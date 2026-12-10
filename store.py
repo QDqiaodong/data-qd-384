@@ -1,5 +1,16 @@
 """A SQLite WAL record store with revision-bound repair evidence.
 
+Two proofreaders can edit different byte ranges of the same record through
+``Store.patch(name, base_revision, edits, *, ready=None)`` instead of
+round-tripping a full replacement body.  A patch carries only the changed
+``(offset, before, after)`` bytes; disjoint ranges merge across concurrent
+editors while any byte touched by a later revision (even if changed back)
+rejects the older sheet with ``StaleRepair``.  The revision, digest and a
+full same-revision repair witness advance together, the byte changes go
+through SQLite's incremental BLOB API so a small edit never rewrites a
+16 MiB body, and the durable-staging/``ready()``/publish sequence makes an
+in-progress patch invisible until it commits.
+
 In addition to the original revision-bound witness repair, the store can
 seal a consistent point-in-time group of revisions into a dedicated archive
 directory on an external disk.  The archive is self-verifying:
@@ -50,6 +61,12 @@ from pathlib import Path
 
 MAX_ARCHIVE_NAMES = 8
 MAX_PAYLOAD_BYTES = 256 * 1024
+
+# Byte-level patch (Store.patch) limits.
+MAX_PATCH_PAYLOAD_BYTES = 16 * 1024 * 1024
+MAX_PATCH_EDITS = 16
+MAX_PATCH_TOTAL_BYTES = 64 * 1024
+MAX_PATCH_AGE = 32
 
 # Whole-library sync (source -> standby packet chain) limits.
 MAX_SYNC_NAMES = 128
@@ -239,6 +256,7 @@ class Store:
         self.path = path
         self._sync_lock = threading.Lock()   # serializes make_delta / seal_source
         self._apply_lock = threading.Lock()  # serializes apply_delta / promote
+        self._patch_lock = threading.Lock()  # serializes patch ready/publish phases
         with closing(self.connect()) as db:
             mode, = db.execute("PRAGMA journal_mode=WAL").fetchone()
             if mode != "wal":
@@ -268,6 +286,37 @@ class Store:
                     packet BLOB NOT NULL,
                     state TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS patch_state (
+                    name TEXT PRIMARY KEY,
+                    floor_revision INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS patch_history (
+                    name TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    start_off INTEGER NOT NULL,
+                    end_off INTEGER NOT NULL,
+                    PRIMARY KEY (name, revision, start_off, end_off)
+                );
+                CREATE TABLE IF NOT EXISTS patch_pending (
+                    name TEXT PRIMARY KEY,
+                    base_revision INTEGER NOT NULL,
+                    edits BLOB NOT NULL
+                );
+                -- Mutable revision/digest bookkeeping lives in these small
+                -- rows so a byte-level patch never has to scalar-update a row
+                -- holding a multi-megabyte BLOB: doing so makes SQLite rewrite
+                -- the whole overflow chain.  The columns inside records/
+                -- witnesses stay in place as the fallback for libraries that
+                -- predate these tables; COALESCE picks the sidecar when present.
+                CREATE TABLE IF NOT EXISTS record_heads (
+                    name TEXT PRIMARY KEY,
+                    revision INTEGER NOT NULL,
+                    digest BLOB NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS witness_heads (
+                    name TEXT PRIMARY KEY,
+                    revision INTEGER NOT NULL
+                );
             """)
             row = db.execute("SELECT value FROM store_meta WHERE key = 'role'").fetchone()
             if row is None:
@@ -283,6 +332,11 @@ class Store:
                     db.execute("INSERT INTO store_meta VALUES ('role', ?)", (role,))
             elif standby and row[0] != ROLE_STANDBY:
                 raise ValueError(f"this library's stored role is {row[0]!r}, not 'standby'")
+            # A staged-but-unpublished sheet belongs to a patch call that no
+            # longer exists (a process stopped inside its ready callback).  It
+            # never became a revision, so drop it; the same name stays editable.
+            with db:
+                db.execute("DELETE FROM patch_pending")
 
     @staticmethod
     def _meta_in(db, key):
@@ -335,23 +389,75 @@ class Store:
         self._require_writable()
         with self.writer() as db:
             self._check_writable_in(db)
-            current = db.execute("SELECT revision FROM records WHERE name = ?", (name,)).fetchone()
-            revision = 1 if current is None else current[0] + 1
-            db.execute("REPLACE INTO records VALUES (?, ?, ?, ?)", (name, revision, payload, digest(payload)))
+            if db.execute("SELECT 1 FROM records WHERE name = ?", (name,)).fetchone() is None:
+                revision = 1
+            else:
+                # The sidecar head, not the base table column, holds the
+                # authoritative revision once byte-level patches exist.
+                revision = self.record(db, name)[0] + 1
+            body_digest = digest(payload)
+            db.execute("REPLACE INTO records VALUES (?, ?, ?, ?)", (name, revision, payload, body_digest))
             db.execute("REPLACE INTO witnesses VALUES (?, ?, ?)", (name, revision, payload))
+            self._sync_heads_in(db, name, revision, body_digest, revision)
+            # A full replacement resets every byte-level editing baseline:
+            # any sheet based on an older body is stale from now on, and the
+            # earliest still-acceptable patch revision moves to this one.
+            db.execute(
+                "INSERT INTO patch_state (name, floor_revision) VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET floor_revision = excluded.floor_revision",
+                (name, revision),
+            )
+            db.execute("DELETE FROM patch_history WHERE name = ?", (name,))
+            db.execute("DELETE FROM patch_pending WHERE name = ?", (name,))
         return revision
 
     @staticmethod
+    def _sync_heads_in(db, name, record_revision, record_digest, witness_revision):
+        """Point the small revision/digest sidecars at the current row state.
+
+        Keeping these scalars out of the BLOB-bearing rows lets byte-level
+        patches advance the revision without rewriting a large overflow chain.
+        """
+        db.execute(
+            "INSERT INTO record_heads (name, revision, digest) VALUES (?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET revision = excluded.revision, "
+            "digest = excluded.digest",
+            (name, record_revision, bytes(record_digest)),
+        )
+        db.execute(
+            "INSERT INTO witness_heads (name, revision) VALUES (?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET revision = excluded.revision",
+            (name, witness_revision),
+        )
+
+    @staticmethod
     def record(db, name):
-        row = db.execute("SELECT revision, payload, digest FROM records WHERE name = ?", (name,)).fetchone()
+        """Return the live ``(revision, payload, digest)`` tuple for ``name``.
+
+        The authoritative revision/digest come from the small sidecar rows
+        once they exist (they always do for any write made by this version);
+        libraries predating the sidecars fall back to the base table columns.
+        """
+        row = db.execute(
+            "SELECT r.payload, COALESCE(h.revision, r.revision), "
+            "COALESCE(h.digest, r.digest) "
+            "FROM records AS r LEFT JOIN record_heads AS h ON h.name = r.name "
+            "WHERE r.name = ?",
+            (name,),
+        ).fetchone()
         if row is None:
             raise KeyError(name)
-        return row
+        return row[1], row[0], row[2]
 
     @staticmethod
     def witness(db, name, revision, expected):
-        row = db.execute("SELECT payload FROM witnesses WHERE name = ? AND revision = ?", (name, revision)).fetchone()
-        if row is None or digest(row[0]) != expected:
+        row = db.execute(
+            "SELECT w.payload, COALESCE(h.revision, w.revision) "
+            "FROM witnesses AS w LEFT JOIN witness_heads AS h ON h.name = w.name "
+            "WHERE w.name = ?",
+            (name,),
+        ).fetchone()
+        if row is None or row[1] != revision or digest(row[0]) != expected:
             raise DamagedRecord("repair witness failed verification")
         return row[0]
 
@@ -379,8 +485,394 @@ class Store:
             if state != (ticket.revision, ticket.observed, ticket.digest) or digest(state[1]) == state[2]:
                 raise StaleRepair("record changed since inspection")
             payload = self.witness(db, ticket.name, ticket.revision, ticket.digest)
-            db.execute("UPDATE records SET payload = ? WHERE name = ?", (payload, ticket.name))
+            rowid = db.execute(
+                "SELECT rowid FROM records WHERE name = ?", (ticket.name,)
+            ).fetchone()[0]
+            blob = db.blobopen("records", "payload", rowid)
+            try:
+                if len(blob) != len(payload):
+                    # Same-digest bodies of different lengths cannot occur in
+                    # practice; keep a safe full-row fallback just in case.
+                    db.execute(
+                        "UPDATE records SET payload = ?, revision = ?, digest = ? WHERE name = ?",
+                        (payload, ticket.revision, ticket.digest, ticket.name),
+                    )
+                else:
+                    # Incremental restore: rewrite only the pages whose bytes
+                    # differ, so one corrupted byte in a 16 MiB body dirties a
+                    # single page instead of the whole overflow chain.
+                    step = 4096
+                    for offset in range(0, len(payload), step):
+                        chunk = payload[offset:offset + step]
+                        if blob[offset:offset + len(chunk)] != chunk:
+                            blob.seek(offset)
+                            blob.write(chunk)
+            finally:
+                blob.close()
+            if digest(self.record(db, ticket.name)[1]) != ticket.digest:
+                raise DamagedRecord("restored body failed verification")
+            # Keep the sidecar revision/digest as the authoritative
+            # unchanged-revision state.
+            self._sync_heads_in(
+                db, ticket.name, ticket.revision, ticket.digest, ticket.revision
+            )
             return ticket.revision, payload
+
+    # ------------------------------------------------------------------
+    # Byte-level patch editing with range-conflict detection
+    # ------------------------------------------------------------------
+    #
+    # A patch carries only the changed bytes (1-16 equal-length
+    # ``(offset, before, after)`` edits totalling at most 64 KiB) rather
+    # than a full replacement body, so two proofreaders editing disjoint
+    # byte ranges can both succeed.  Every successful patch increments the
+    # revision by one and records the byte ranges it touched; a later sheet
+    # whose base revision predates a recorded touch that overlaps any of its
+    # own ranges is rejected as StaleRepair (even when the bytes were later
+    # changed back to their original values).  A full ``put`` or taking the
+    # body over from a standby packet resets the floor and clears the
+    # history for that name.
+    #
+    # Publishing is staged like ``apply_delta``: the (small) edit sheet is
+    # persisted durably in ``patch_pending`` first, ``ready()`` fires exactly
+    # once while readers still see the old revision, and only after the
+    # callback returns is the current state re-checked and the new revision
+    # published.  The actual byte changes use SQLite's incremental BLOB API,
+    # so even on a 16 MiB record a 4 KiB edit dirties only a handful of
+    # pages in both the record and the witness; the witness is edited in the
+    # same transaction, keeping it a complete same-revision repair image.
+
+    @staticmethod
+    def _pack_edits(edits):
+        """Validate and normalize an edit sequence into a compact blob.
+
+        Structural validation (types, counts, lengths, overlap, total
+        touched bytes) happens before any database state is consulted.
+        Raises ValueError for anything outside the patch contract.
+        """
+        if isinstance(edits, (str, bytes, bytearray)):
+            raise ValueError("edits must be a sequence of 1 to 16 (offset, before, after) tuples")
+        try:
+            edits = list(edits)
+        except TypeError as exc:
+            raise ValueError("edits must be a sequence of 1 to 16 (offset, before, after) tuples") from exc
+        if not 1 <= len(edits) <= MAX_PATCH_EDITS:
+            raise ValueError(f"edits must contain between 1 and {MAX_PATCH_EDITS} entries")
+        normalized = []
+        total = 0
+        for edit in edits:
+            if not isinstance(edit, (tuple, list)) or len(edit) != 3:
+                raise ValueError("each edit must be a (offset, before, after) tuple")
+            offset, before, after = edit
+            if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+                raise ValueError("edit offset must be a non-negative integer")
+            if not isinstance(before, (bytes, bytearray)) or not isinstance(after, (bytes, bytearray)):
+                raise ValueError("edit before/after values must be bytes")
+            before, after = bytes(before), bytes(after)
+            if len(before) == 0 or len(before) != len(after):
+                raise ValueError("edit before and after must be equal-length, non-empty bytes")
+            normalized.append((offset, before, after))
+            total += len(before)
+        if total > MAX_PATCH_TOTAL_BYTES:
+            raise ValueError("total edited length must not exceed 64 KiB")
+        spans = sorted((offset, offset + len(before)) for offset, before, _after in normalized)
+        for (start1, end1), (start2, end2) in zip(spans, spans[1:]):
+            if start2 < end1:
+                raise ValueError("edit ranges must not overlap")
+        packed = bytearray()
+        packed += struct.pack(">H", len(normalized))
+        for offset, before, after in normalized:
+            # A single edit may be as long as 64 KiB (65536 bytes), which
+            # needs a 32-bit length field rather than an unsigned short.
+            packed += struct.pack(">QI", offset, len(before))
+            packed += before
+            packed += after
+        return bytes(packed)
+
+    @staticmethod
+    def _unpack_edits(packed):
+        """Reverse :meth:`_pack_edits`; raise DamagedRecord for bad sheets."""
+        try:
+            if not isinstance(packed, (bytes, bytearray)) or len(packed) < 2:
+                raise DamagedRecord("staged patch sheet is truncated")
+            view = bytes(packed)
+            (count,) = struct.unpack(">H", view[:2])
+            pos = 2
+            edits = []
+            for _ in range(count):
+                offset, length = struct.unpack(">QI", view[pos:pos + 12])
+                pos += 12
+                before = view[pos:pos + length]
+                pos += length
+                after = view[pos:pos + length]
+                pos += length
+                if len(before) != length or len(after) != length:
+                    raise DamagedRecord("staged patch sheet is truncated")
+                edits.append((offset, before, after))
+            if pos != len(view) or not edits:
+                raise DamagedRecord("staged patch sheet has a malformed layout")
+        except struct.error as exc:
+            raise DamagedRecord("staged patch sheet is unparseable") from exc
+        return edits
+
+    def patch(self, name, base_revision, edits, *, ready=None):
+        """Apply byte-level edits to ``name`` on top of ``base_revision``.
+
+        Returns the new revision number on success.  Edits targeting ranges
+        untouched since the base revision merge alongside concurrent edits;
+        overlapping history, stale/future base revisions, wrong ``before``
+        bytes and unverifiable bodies raise StaleRepair or DamagedRecord
+        without changing anything.
+        """
+        if not isinstance(name, str) or not name:
+            raise ValueError("patch name must be a non-empty string")
+        if isinstance(base_revision, bool) or not isinstance(base_revision, int) or base_revision < 1:
+            raise ValueError("base_revision must be a positive integer")
+        if ready is not None and not callable(ready):
+            raise ValueError("ready must be a callable")
+        packed = self._pack_edits(edits)
+        self._require_writable()
+        # The ready/publish window is per-process serialized so a blocked
+        # callback cannot deadlock another patch of the same Store object;
+        # separate Store instances (and processes) still interleave at the
+        # SQLite level, where every conflict is re-detected on publish.
+        with self._patch_lock:
+            with self.writer() as db:
+                self._check_writable_in(db)
+                self._stage_patch(db, name, base_revision, packed)
+            # The edit sheet is now durable; readers still see the old
+            # revision while the callback may block.  Other Store instances
+            # (and threads with their own Store objects) can still stage and
+            # publish disjoint edits during this window.
+            if ready is not None:
+                try:
+                    ready()
+                except BaseException:
+                    # The callback failed before publishing: drop our own
+                    # staging row and let the original exception propagate.
+                    # Nothing published, so no revision changed.
+                    self._discard_pending(name, packed)
+                    raise
+            try:
+                with self.writer() as db:
+                    self._check_writable_in(db)
+                    published = self._publish_patch(db, name, base_revision, packed)
+            except BaseException:
+                # A rejected publish (stale bytes, conflict, damage) commits
+                # nothing; remove the now-dead staging row as well.  Matched on
+                # the exact sheet bytes so a concurrent editor's row survives.
+                self._discard_pending(name, packed)
+                raise
+        return published
+
+    def _discard_pending(self, name, packed):
+        try:
+            with closing(self.connect()) as cleanup_db, cleanup_db:
+                cleanup_db.execute("BEGIN IMMEDIATE")
+                cleanup_db.execute(
+                    "DELETE FROM patch_pending WHERE name = ? AND edits = ?",
+                    (name, packed),
+                )
+        except sqlite3.Error:
+            # A cleanup failure must not mask the StaleRepair/DamagedRecord
+            # that triggered it; a leftover staging row is harmless and is
+            # reclaimed on the next reopen or successful publish.
+            pass
+
+    def _stage_patch(self, db, name, base_revision, packed):
+        """Validate everything against the committed state and persist the sheet.
+
+        The staged row is crash-recovery bookkeeping only; publishing always
+        re-judges against the live state, so a sheet left staged by a process
+        that stopped inside ``ready()`` never blocks another proofreader.
+        """
+        edits = self._unpack_edits(packed)
+        revision, payload, expected = self.record(db, name)
+        if len(payload) > MAX_PATCH_PAYLOAD_BYTES:
+            raise ValueError(f"record {name!r} payload exceeds the 16 MiB patch scope")
+        if not isinstance(expected, (bytes, bytearray)) or len(expected) != 32:
+            raise DamagedRecord(f"record {name!r} has no valid original digest")
+        expected = bytes(expected)
+        payload = bytes(payload)
+        if digest(payload) != expected:
+            raise DamagedRecord(f"record {name!r} failed verification")
+        # A new revision must keep a full local repair image: refuse to stage
+        # anything if the same-revision witness cannot be authenticated.
+        self.witness(db, name, revision, expected)
+        if base_revision > revision:
+            raise StaleRepair("base revision is newer than the current revision")
+        if revision - base_revision > MAX_PATCH_AGE:
+            raise StaleRepair("base revision lags more than 32 revisions behind")
+        floor_row = db.execute(
+            "SELECT floor_revision FROM patch_state WHERE name = ?", (name,)
+        ).fetchone()
+        # Names created before patch support have no state row: their current
+        # revision is the first legal editing baseline.
+        floor = revision if floor_row is None else floor_row[0]
+        if base_revision < floor:
+            raise StaleRepair(
+                "base revision predates the last full replacement or standby takeover"
+            )
+
+        spans = []
+        for offset, before, after in edits:
+            end = offset + len(before)
+            if end > len(payload):
+                raise ValueError("edit range extends beyond the record body")
+            if bytes(payload[offset:end]) != before:
+                raise StaleRepair("current bytes do not match the edit's before value")
+            spans.append((offset, end))
+
+        # Any successful revision strictly after the base that touched one of
+        # this sheet's bytes conflicts -- even if those bytes were changed
+        # back to their original values.  Adjacent ranges (end == next start)
+        # do not overlap and are allowed to merge.
+        if base_revision < revision:
+            conflicts = db.execute(
+                "SELECT 1 FROM patch_history WHERE name = ? AND revision > ? AND revision <= ? "
+                "AND start_off < ? AND end_off > ? LIMIT 1",
+                (name, base_revision, revision,
+                 max(end for _s, end in spans),
+                 min(start for start, _e in spans)),
+            ).fetchone()
+            if conflicts is not None:
+                raise StaleRepair("an intervening edit already touched one of these bytes")
+
+        db.execute(
+            "INSERT INTO patch_pending (name, base_revision, edits) "
+            "VALUES (?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET base_revision = excluded.base_revision, "
+            "edits = excluded.edits",
+            (name, base_revision, packed),
+        )
+
+    def _publish_patch(self, db, name, base_revision, packed):
+        """Re-judge against the live state and publish the staged sheet.
+
+        Everything decided here is recomputed from committed rows, never from
+        the staging row: a disjoint edit committed while ``ready()`` was
+        running therefore merges instead of being rejected.
+        """
+        edits = self._unpack_edits(packed)
+        revision, payload, expected = self.record(db, name)
+        new_revision = revision + 1
+        if len(payload) > MAX_PATCH_PAYLOAD_BYTES:
+            raise ValueError(f"record {name!r} payload exceeds the 16 MiB patch scope")
+        if not isinstance(expected, (bytes, bytearray)) or len(expected) != 32:
+            raise DamagedRecord(f"record {name!r} has no valid original digest")
+        expected = bytes(expected)
+        if digest(bytes(payload)) != expected:
+            raise DamagedRecord(f"record {name!r} failed verification")
+        if base_revision > revision or revision - base_revision > MAX_PATCH_AGE:
+            raise StaleRepair("base revision is no longer within the accepted window")
+        floor_row = db.execute(
+            "SELECT floor_revision FROM patch_state WHERE name = ?", (name,)
+        ).fetchone()
+        floor = revision if floor_row is None else floor_row[0]
+        if base_revision < floor:
+            raise StaleRepair(
+                "base revision predates the last full replacement or standby takeover"
+            )
+
+        spans = []
+        payload_len = len(payload)
+        for offset, before, _after in edits:
+            end = offset + len(before)
+            if end > payload_len:
+                raise ValueError("edit range extends beyond the record body")
+            if bytes(payload[offset:end]) != before:
+                raise StaleRepair("current bytes do not match the edit's before value")
+            spans.append((offset, end))
+        if base_revision < revision:
+            conflict = db.execute(
+                "SELECT 1 FROM patch_history WHERE name = ? AND revision > ? AND revision <= ? "
+                "AND start_off < ? AND end_off > ? LIMIT 1",
+                (name, base_revision, revision,
+                 max(end for _s, end in spans),
+                 min(start for start, _e in spans)),
+            ).fetchone()
+            if conflict is not None:
+                raise StaleRepair("an intervening edit already touched one of these bytes")
+
+        # The same-revision witness must be an intact repair image of the
+        # body currently on record before any byte is touched.
+        self.witness(db, name, revision, expected)
+
+        record_rowid = db.execute(
+            "SELECT rowid FROM records WHERE name = ?", (name,)
+        ).fetchone()[0]
+        witness_rowid = db.execute(
+            "SELECT rowid FROM witnesses WHERE name = ?",
+            (name,),
+        ).fetchone()[0]
+        record_blob = db.blobopen("records", "payload", record_rowid)
+        witness_blob = db.blobopen("witnesses", "payload", witness_rowid)
+        try:
+            for offset, _before, after in edits:
+                record_blob.seek(offset)
+                record_blob.write(after)
+                witness_blob.seek(offset)
+                witness_blob.write(after)
+        finally:
+            record_blob.close()
+            witness_blob.close()
+
+        # Read both images back and verify them explicitly.  A no-op edit
+        # (after == before) legitimately leaves the body identical, so the
+        # proof is "each edited range now holds after", not a changed digest.
+        new_payload = bytes(self.record(db, name)[1])
+        for offset, _before, after in edits:
+            if new_payload[offset:offset + len(after)] != after:
+                raise DamagedRecord(f"record {name!r} failed verification after patching")
+        witness_row = db.execute(
+            "SELECT w.payload, COALESCE(h.revision, w.revision) AS wrev "
+            "FROM witnesses AS w LEFT JOIN witness_heads AS h ON h.name = w.name "
+            "WHERE w.name = ?",
+            (name,),
+        ).fetchone()
+        if witness_row is None or witness_row[1] != revision or \
+                digest(bytes(witness_row[0])) != digest(new_payload):
+            raise DamagedRecord(f"witness for {name!r} failed verification after patching")
+
+        new_digest = digest(new_payload)
+        # Advance the revision through the small sidecar rows only: the
+        # BLOB-bearing rows keep their overflow chains untouched.  The upsert
+        # also covers a library whose record predates the sidecar tables.
+        db.execute(
+            "INSERT INTO record_heads (name, revision, digest) VALUES (?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET revision = excluded.revision, "
+            "digest = excluded.digest",
+            (name, new_revision, new_digest),
+        )
+        db.execute(
+            "INSERT INTO witness_heads (name, revision) VALUES (?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET revision = excluded.revision",
+            (name, new_revision),
+        )
+        db.executemany(
+            "INSERT INTO patch_history (name, revision, start_off, end_off) "
+            "VALUES (?, ?, ?, ?)",
+            [(name, new_revision, start, end) for start, end in spans],
+        )
+        # Conflict detection never consults revisions at or below the oldest
+        # still-acceptable base (current minus the 32-revision window), so
+        # drop the dead history to keep long-running libraries bounded.
+        db.execute(
+            "DELETE FROM patch_history WHERE name = ? AND revision <= ?",
+            (name, new_revision - MAX_PATCH_AGE),
+        )
+        if floor_row is None:
+            db.execute(
+                "INSERT INTO patch_state (name, floor_revision) VALUES (?, ?)",
+                (name, base_revision),
+            )
+        # Clear our own staging row only; another proofreader's sheet staged
+        # while the callback was running must stay until it publishes.
+        db.execute(
+            "DELETE FROM patch_pending WHERE name = ? AND edits = ?",
+            (name, packed),
+        )
+        return new_revision
 
     # ------------------------------------------------------------------
     # Archive export / verification / retirement / archive repair
@@ -738,9 +1230,10 @@ class Store:
                     )
             for name, (revision, _original_digest) in checklist.items():
                 cursor = db.execute(
-                    "DELETE FROM witnesses WHERE name = ? AND revision = ?",
-                    (name, revision),
+                    "DELETE FROM witnesses WHERE name = ?",
+                    (name,),
                 )
+                db.execute("DELETE FROM witness_heads WHERE name = ?", (name,))
                 deleted += cursor.rowcount if cursor.rowcount is not None and cursor.rowcount > 0 else 0
 
         if deleted:
@@ -839,11 +1332,16 @@ class Store:
         """
         state = {}
         rows = db.execute(
-            "SELECT name, revision, payload, digest FROM records ORDER BY name"
+            "SELECT r.name, COALESCE(h.revision, r.revision) AS revision, r.payload, "
+            "COALESCE(h.digest, r.digest) AS digest "
+            "FROM records AS r LEFT JOIN record_heads AS h ON h.name = r.name "
+            "ORDER BY r.name"
         ).fetchall()
         for name, revision, payload, original_digest in rows:
             witness_row = db.execute(
-                "SELECT payload FROM witnesses WHERE name = ? AND revision = ?",
+                "SELECT w.payload, COALESCE(wh.revision, w.revision) AS wrev "
+                "FROM witnesses AS w LEFT JOIN witness_heads AS wh ON wh.name = w.name "
+                "WHERE w.name = ? AND wrev = ?",
                 (name, revision),
             ).fetchone()
             witness = None if witness_row is None else bytes(witness_row[0])
@@ -1261,6 +1759,31 @@ class Store:
                     "INSERT INTO witnesses (name, revision, payload) VALUES (?, ?, ?)",
                     (name, entry["revision"], entry["witness"]),
                 )
+            # Keep the sidecars authoritative for the accepted state; remove
+            # the witness head entirely when the peer has no witness so a
+            # missing witness is never fabricated (record()/witness() then
+            # fall back to the base table columns).
+            db.execute("DELETE FROM record_heads WHERE name = ?", (name,))
+            db.execute("DELETE FROM witness_heads WHERE name = ?", (name,))
+            if entry["witness"] is not None:
+                self._sync_heads_in(
+                    db, name, entry["revision"], entry["digest"], entry["revision"]
+                )
+            else:
+                db.execute(
+                    "INSERT INTO record_heads (name, revision, digest) VALUES (?, ?, ?)",
+                    (name, entry["revision"], entry["digest"]),
+                )
+            # Taking the body over from the peer invalidates every locally
+            # issued edit sheet: the floor moves to the accepted revision and
+            # the locally observed touch history no longer describes it.
+            db.execute(
+                "INSERT INTO patch_state (name, floor_revision) VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET floor_revision = excluded.floor_revision",
+                (name, entry["revision"]),
+            )
+            db.execute("DELETE FROM patch_history WHERE name = ?", (name,))
+            db.execute("DELETE FROM patch_pending WHERE name = ?", (name,))
         self._set_meta_in(db, "current_cut", info["cut"])
         self._set_meta_in(db, "chain_epoch", str(info["epoch"]))
         if info["final"]:

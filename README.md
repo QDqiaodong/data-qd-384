@@ -1,4 +1,4 @@
-# Revision-bound WAL repair, sealed archives and standby failover
+# Revision-bound WAL repair, byte-level patches, sealed archives and standby failover
 
 `Store` is a named binary record store in SQLite WAL mode. Every record carries
 a revision, a SHA-256 digest of its body and a same-revision witness in the
@@ -6,6 +6,62 @@ a revision, a SHA-256 digest of its body and a same-revision witness in the
 `repair()` restore a damaged current payload from the local witness while the
 record still matches the ticket. A new `put()` increments the revision and
 replaces record and witness atomically.
+
+## Byte-level patches with range-conflict merging
+
+Two proofreaders editing different byte ranges of the same record no longer
+clobber each other by round-tripping a full `put()` body. `patch()` submits
+only the changed bytes and merges non-conflicting edits:
+
+```python
+new_revision = store.patch(
+    "doc",
+    base_revision,                                  # revision the editor saw
+    [(offset, before, after), ...],                 # 1-16 equal-length edits
+    ready=lambda: ...,                              # optional, may block
+)
+```
+
+Semantics:
+
+* Records from 1 byte to 16 MiB are patchable. Each edit is a
+  `(offset, before, after)` tuple of equal-length, non-empty `bytes`; offsets
+  are zero-based, edits may arrive out of order but their ranges must not
+  overlap or run past the body, and the total edited length is at most 64 KiB.
+  Bad arguments, or a library that is not writable, raise `ValueError`; an
+  unknown name raises `KeyError`.
+* `base_revision` must be a positive revision the editor observed. A base
+  newer than the current revision, lagging more than 32 revisions, or older
+  than the name's most recent full `put()` (or a body taken over from the
+  standby) raises `StaleRepair`. After the base revision, any successful edit
+  that touched one of this sheet's bytes — even bytes later changed back to
+  their original value — also raises `StaleRepair`; a current byte that does
+  not equal `before` is refused the same way. Edits confined to other ranges
+  merge, and adjacent (non-overlapping) byte ranges are accepted together.
+* A healthy body or same-revision witness that cannot be authenticated raises
+  `DamagedRecord`. Every rejection leaves the body, revision and witnesses
+  untouched.
+* Each success increments the revision by one and atomically installs the new
+  body, the new digest and a new witness that can independently repair the
+  whole body — including bytes inside the just-edited ranges. The byte
+  changes use SQLite's incremental BLOB API through small sidecar revision
+  rows, so patching a few KiB of a 16 MiB record dirties only the touched
+  pages: the total logical size of ordinary files in the library directory
+  grows by well under 2 MiB even after ten edits with a reader pinned on the
+  original snapshot.
+* `ready()` is called at most once, only the first time the publish
+  conditions hold, after the small edit sheet is durable but while readers
+  still see the old revision; other reads and disjoint edits continue during
+  the callback. The conditions are re-judged from live state at publish time,
+  and an exception raised by the callback propagates unchanged. A force-stop
+  inside `ready()` leaves the old revision as the latest visible state (the
+  uncommitted sheet is discarded on reopen); a force-stop after a successful
+  return preserves the complete new revision. Names written before patch
+  support (no recorded edit history) become editable from their current
+  revision.
+* `read()`, `ticket()` and `repair()` keep their original behavior — repair
+  restores damaged edited bytes without moving the revision — and archives and
+  source/standby sync continue to work within their own size limits.
 
 ## Source / standby replication
 
@@ -141,4 +197,8 @@ reclamation, and archive-backed repair. `test_sync.py` covers the source /
 standby packet chain: identical retries, rejection of foreign/out-of-order/
 truncated/altered packets, crash-safe staging across SIGKILL, the hovering
 uncommitted writer during a packet fetch, sealing, and final-packet failover
-with promotion.
+with promotion. `test_patch.py` covers byte-level patching: edit validation,
+disjoint/adjacent merging, touch-and-revert and stale-base rejection, the
+32-revision window, full-`put`/takeover floors, the paused-`ready()` merge
+window, the library growth budget, SIGKILL before and after publishing, and
+ticket/repair restoration of damaged edited bytes.
