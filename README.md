@@ -114,6 +114,65 @@ Semantics:
   restores damaged edited bytes without moving the revision — and archives and
   source/standby sync continue to work within their own size limits.
 
+## Two-party revision delivery
+
+Two verifier parties that poll a record only occasionally would otherwise
+miss intermediate revisions: after two quick edits, `read()` only shows the
+latest.  One name per library can instead be placed under delivery
+supervision, giving both parties an independent, in-order pickup queue of
+every confirmed revision:
+
+```python
+store.enable_delivery("doc", ["qa-a", "qa-b"])     # current revision = first item
+
+item = store.next_delivery("doc", "qa-a")          # (revision, payload) or None
+store.ack_delivery("doc", "qa-a", item[0])         # confirm exactly that item
+```
+
+Semantics:
+
+* `enable_delivery(name, consumers)` binds one existing name (1–128 UTF-8
+  bytes, payload 1 byte to 8 MiB) to exactly two distinct 1–32 byte ASCII
+  consumer names and returns `None`.  The revision current at enable time is
+  both parties' first item.  Only one name per library may be bound;
+  retrying with the same name and the same two parties is a no-op that never
+  resets progress.  Bad parameters, a non-writable role or a conflicting
+  binding raise `ValueError`, an unknown name raises `KeyError`, and a
+  payload that fails verification raises `DamagedRecord`.
+* Every successful `put()`, `patch()` and `put_stream()` on the bound name
+  adds exactly one item — including revisions whose payload is identical to
+  the previous one.  `repair()` of the same revision adds none.  Ordinary
+  `read()` still returns the latest commit, and unbound names work exactly
+  as before.
+* `next_delivery(name, consumer)` returns the consumer's oldest unconfirmed
+  `(revision, payload)`, or `None` when caught up.  Repeated calls return
+  the same revision with its original payload even after later commits; the
+  body is reconstructed from the live record plus compact reverse deltas
+  (a patch's overwritten ranges, a replacement's previous body) and verified
+  against the item's original digest on every pickup — failure raises
+  `DamagedRecord`.  Pickup needs no held connection between calls.
+* `ack_delivery(name, consumer, revision)` durably confirms exactly the
+  consumer's next item and returns `None`; retrying the most recent
+  confirmation is a no-op, while skipped, out-of-order or unknown
+  confirmations and unbound names/consumers raise `ValueError`.  One party's
+  progress never moves the other's, and a returned confirmation survives an
+  immediate force-stop.
+* At most 16 revisions not yet confirmed by BOTH parties may be outstanding.
+  A write that would take effect while the queue is full fails with
+  `DeliveryFull` and changes nothing — the current revision does not move
+  and no queue side effect is left behind.  One party's confirmations alone
+  never free a slot.  For `patch()` the capacity is judged at publish time,
+  so a sheet paused inside `ready()` neither publishes nor reserves a slot
+  (other verifications and legal writes proceed meanwhile), and the updated
+  payload must stay within the 1 byte – 8 MiB delivery range.
+* A committed write and its queue item are durable together, so a
+  force-stop right after a write or a confirmation reopens with both the
+  current record and every pending item intact.  Because queued revisions
+  are stored as reverse deltas rather than full copies, sixteen pending
+  4 KiB edits of an 8 MiB record grow the library directory by well under
+  4 MiB, and repeated full 2 MiB replacements (each confirmed by both
+  parties before the next) keep the directory at a steady size.
+
 ## Source / standby replication
 
 A whole library (up to 128 names of 1–128 UTF-8 bytes each, payloads up to
@@ -258,4 +317,9 @@ judgment, source disconnects, witness repair of streamed records, edit-sheet
 invalidation, bounded verified reads pinned to one revision, a paused device
 racing concurrent `put()`/`patch()` calls, SIGKILL mid-stream, a 64 MiB commit
 and streamed read in separate processes under a 24 MiB RSS budget, and
-tail-damaged legacy libraries.
+tail-damaged legacy libraries. `test_delivery.py` covers the two-party
+delivery queue: enable/next/ack validation, independent in-order pickup,
+item production by every write path, the 16-pending capacity gate and
+`DeliveryFull`, delivery size limits, repair producing no items, SIGKILL
+durability of writes and confirmations, and both acceptance scenarios with
+their library-directory growth budgets.

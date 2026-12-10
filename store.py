@@ -40,6 +40,19 @@ directory on an external disk.  The archive is self-verifying:
 * ``repair_from_archive`` restores a damaged current payload from a verified
   archive without rebuilding the local witness.
 
+One record per library can additionally be placed under two-party delivery
+supervision (``Store.enable_delivery(name, consumers)``).  Every confirmed
+revision of that name -- starting with the revision current at enable time
+and continuing with every successful ``put``/``patch``/``put_stream`` --
+becomes one queue item that each of the two bound consumers must pick up
+independently and in order through ``Store.next_delivery(name, consumer)``
+and confirm through ``Store.ack_delivery(name, consumer, revision)``.  Items
+are reconstructed from the live record plus compact reverse deltas, verified
+against their original digests on every pickup, and at most 16 revisions not
+yet confirmed by BOTH parties may be outstanding: a write that would take
+effect with a full queue is refused with ``DeliveryFull`` and changes
+nothing.
+
 The store also replicates a whole library (up to 128 names of 1-128 UTF-8
 bytes each, payloads up to 256 KiB) from a writable source to a read-only
 standby over a single self-contained byte-packet chain:
@@ -91,6 +104,13 @@ _STREAM_COPY_CHUNK = 1024 * 1024
 MAX_SYNC_NAMES = 128
 MAX_SYNC_NAME_BYTES = 128
 
+# Two-party delivery queue (Store.enable_delivery / next_delivery /
+# ack_delivery) limits.
+MAX_DELIVERY_NAME_BYTES = 128
+MAX_DELIVERY_PAYLOAD_BYTES = 8 * 1024 * 1024
+MAX_DELIVERY_PENDING = 16
+MAX_DELIVERY_CONSUMER_BYTES = 32
+
 ROLE_SOURCE = "source"
 ROLE_STANDBY = "standby"
 ROLE_PRIMARY = "primary"
@@ -113,6 +133,10 @@ class DamagedRecord(Exception):
 
 
 class StaleRepair(Exception):
+    pass
+
+
+class DeliveryFull(Exception):
     pass
 
 
@@ -361,6 +385,34 @@ class Store:
                     name TEXT PRIMARY KEY,
                     revision INTEGER NOT NULL
                 );
+                -- Two-party delivery queue: one bound name per library, one
+                -- queue item per confirmed revision of that name, and one
+                -- progress row per bound consumer.  An item's delta is the
+                -- REVERSE delta that turns this revision's payload back into
+                -- the previous revision's payload (a full old body for
+                -- put/put_stream, the touched byte ranges for a patch), so
+                -- any queued revision can be reconstructed from the live
+                -- record without storing per-revision copies.  Items are
+                -- deleted as soon as BOTH consumers have confirmed them.
+                CREATE TABLE IF NOT EXISTS delivery_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    name TEXT NOT NULL,
+                    consumer_a TEXT NOT NULL,
+                    consumer_b TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS delivery_items (
+                    name TEXT NOT NULL,
+                    revision INTEGER NOT NULL,
+                    digest BLOB NOT NULL,
+                    delta BLOB,
+                    PRIMARY KEY (name, revision)
+                );
+                CREATE TABLE IF NOT EXISTS delivery_progress (
+                    name TEXT NOT NULL,
+                    consumer TEXT NOT NULL,
+                    acked_revision INTEGER NOT NULL,
+                    PRIMARY KEY (name, consumer)
+                );
             """)
             row = db.execute("SELECT value FROM store_meta WHERE key = 'role'").fetchone()
             if row is None:
@@ -433,12 +485,22 @@ class Store:
         self._require_writable()
         with self.writer() as db:
             self._check_writable_in(db)
+            delivery = self._delivery_enabled_in(db, name)
+            if delivery and not 1 <= len(payload) <= MAX_DELIVERY_PAYLOAD_BYTES:
+                raise ValueError("delivery payloads must be 1 byte to 8 MiB")
+            old_payload = None
             if db.execute("SELECT 1 FROM records WHERE name = ?", (name,)).fetchone() is None:
                 revision = 1
             else:
                 # The sidecar head, not the base table column, holds the
                 # authoritative revision once byte-level patches exist.
-                revision = self.record(db, name)[0] + 1
+                state = self.record(db, name)
+                revision = state[0] + 1
+                if delivery:
+                    # The replaced body becomes the new item's reverse delta.
+                    old_payload = bytes(state[1])
+            if delivery:
+                self._require_delivery_slot_in(db, name)
             body_digest = digest(payload)
             db.execute("REPLACE INTO records VALUES (?, ?, ?, ?)", (name, revision, payload, body_digest))
             db.execute("REPLACE INTO witnesses VALUES (?, ?, ?)", (name, revision, payload))
@@ -453,6 +515,10 @@ class Store:
             )
             db.execute("DELETE FROM patch_history WHERE name = ?", (name,))
             db.execute("DELETE FROM patch_pending WHERE name = ?", (name,))
+            if delivery:
+                self._append_delivery_item_in(
+                    db, name, revision, body_digest, self._delivery_delta_full(old_payload)
+                )
         return revision
 
     @staticmethod
@@ -842,6 +908,12 @@ class Store:
         # body currently on record before any byte is touched.
         self.witness(db, name, revision, expected)
 
+        # A delivery-bound name admits this edit only while its queue still
+        # has a free slot at the moment the edit takes effect.
+        delivery = self._delivery_enabled_in(db, name)
+        if delivery:
+            self._require_delivery_slot_in(db, name)
+
         record_rowid = db.execute(
             "SELECT rowid FROM records WHERE name = ?", (name,)
         ).fetchone()[0]
@@ -905,6 +977,14 @@ class Store:
             "DELETE FROM patch_history WHERE name = ? AND revision <= ?",
             (name, new_revision - MAX_PATCH_AGE),
         )
+        if delivery:
+            # The overwritten byte ranges are the new item's reverse delta.
+            self._append_delivery_item_in(
+                db, name, new_revision, new_digest,
+                self._delivery_delta_ranges(
+                    [(offset, before) for offset, before, _after in edits]
+                ),
+            )
         if floor_row is None:
             db.execute(
                 "INSERT INTO patch_state (name, floor_revision) VALUES (?, ?)",
@@ -1071,6 +1151,15 @@ class Store:
                 )
             else:
                 new_revision = current + 1
+            # A delivery-bound name keeps its own size range and capacity
+            # gate; the replaced body becomes the new item's reverse delta.
+            delivery = self._delivery_enabled_in(db, name)
+            old_payload = None
+            if delivery:
+                if not 1 <= size <= MAX_DELIVERY_PAYLOAD_BYTES:
+                    raise ValueError("delivery payloads must be 1 byte to 8 MiB")
+                self._require_delivery_slot_in(db, name)
+                old_payload = bytes(self.record(db, name)[1])
             # Reserve both overflow chains up front as zeroblobs, then fill
             # them through the incremental BLOB API: the 64 MiB body crosses
             # into the database in small pieces, never as one allocation.
@@ -1105,6 +1194,11 @@ class Store:
             )
             db.execute("DELETE FROM patch_history WHERE name = ?", (name,))
             db.execute("DELETE FROM patch_pending WHERE name = ?", (name,))
+            if delivery:
+                self._append_delivery_item_in(
+                    db, name, new_revision, expected,
+                    self._delivery_delta_full(old_payload),
+                )
         return new_revision
 
     @contextmanager
@@ -1167,6 +1261,295 @@ class Store:
                 except sqlite3.Error:
                     pass
                 db.close()
+
+    # ------------------------------------------------------------------
+    # Two-party delivery queue for every confirmed revision of one name
+    # ------------------------------------------------------------------
+    #
+    # ``enable_delivery`` binds ONE existing name of this library to exactly
+    # two consumers.  From then on every confirmed revision of that name --
+    # the revision current at enable time plus every successful
+    # ``put``/``patch``/``put_stream`` -- is one queue item that each consumer
+    # picks up independently and strictly in order:
+    #
+    # * ``next_delivery(name, consumer)`` returns the consumer's oldest
+    #   unconfirmed ``(revision, payload)`` (or ``None`` when caught up).
+    #   The payload is reconstructed from the live record plus the reverse
+    #   deltas of every newer queued revision and is verified against the
+    #   item's original digest on every pickup, so a later commit can never
+    #   make an earlier pickup skip or alter a revision, and any damage
+    #   surfaces as DamagedRecord.
+    # * ``ack_delivery(name, consumer, revision)`` durably confirms exactly
+    #   the consumer's next item (retrying the most recent confirmation is a
+    #   no-op; skipping is ValueError).  One party's progress never moves the
+    #   other, and an item disappears only once BOTH parties confirmed it.
+    # * A write on the bound name is admitted only when fewer than
+    #   MAX_DELIVERY_PENDING revisions are still unconfirmed by both parties
+    #   at the moment it takes effect; otherwise it fails with DeliveryFull
+    #   and changes nothing (the current revision does not move and no queue
+    #   side effect is left behind).  For ``patch`` the check happens at
+    #   publish time, so a sheet paused inside ``ready()`` neither publishes
+    #   nor reserves a slot.
+    #
+    # Reverse deltas keep the queue small: a patch-produced item stores only
+    # the byte ranges it overwrote, a full replacement stores the previous
+    # body.  Everything lives in the main database, so a committed write and
+    # its queue item (and every returned confirmation) are durable together
+    # across an immediate force-stop.
+
+    @staticmethod
+    def _validate_delivery_consumers(consumers):
+        """Normalize the consumer pair; raise ValueError for anything else."""
+        if isinstance(consumers, (str, bytes, bytearray)):
+            raise ValueError("consumers must be a pair of distinct 1-32 byte ASCII names")
+        try:
+            consumers = list(consumers)
+        except TypeError as exc:
+            raise ValueError("consumers must be a pair of distinct 1-32 byte ASCII names") from exc
+        if len(consumers) != 2:
+            raise ValueError("delivery requires exactly two consumers")
+        for consumer in consumers:
+            if not isinstance(consumer, str) or not consumer.isascii() \
+                    or not 1 <= len(consumer) <= MAX_DELIVERY_CONSUMER_BYTES:
+                raise ValueError("consumer names must be 1 to 32 ASCII bytes")
+        if consumers[0] == consumers[1]:
+            raise ValueError("the two consumers must be distinct")
+        return sorted(consumers)
+
+    @staticmethod
+    def _delivery_binding_in(db, name):
+        """Return the bound ``(consumer_a, consumer_b)`` for ``name``.
+
+        Raises ValueError when this library has no delivery binding for the
+        name (never enabled, or enabled for a different name).
+        """
+        row = db.execute(
+            "SELECT name, consumer_a, consumer_b FROM delivery_state WHERE id = 1"
+        ).fetchone()
+        if row is None or row[0] != name:
+            raise ValueError(f"record {name!r} has no delivery binding")
+        return row[1], row[2]
+
+    @staticmethod
+    def _delivery_enabled_in(db, name):
+        row = db.execute("SELECT name FROM delivery_state WHERE id = 1").fetchone()
+        return row is not None and row[0] == name
+
+    @staticmethod
+    def _require_delivery_slot_in(db, name):
+        """Admit one more item or raise DeliveryFull.
+
+        Items confirmed by both parties are deleted at confirmation time, so
+        the row count is exactly the number of revisions at least one party
+        is still owed.
+        """
+        pending = db.execute(
+            "SELECT COUNT(*) FROM delivery_items WHERE name = ?", (name,)
+        ).fetchone()[0]
+        if pending >= MAX_DELIVERY_PENDING:
+            raise DeliveryFull(
+                f"delivery queue for {name!r} holds {MAX_DELIVERY_PENDING} "
+                "revisions not yet confirmed by both parties"
+            )
+
+    @staticmethod
+    def _append_delivery_item_in(db, name, revision, item_digest, delta):
+        db.execute(
+            "INSERT INTO delivery_items (name, revision, digest, delta) "
+            "VALUES (?, ?, ?, ?)",
+            (name, revision, bytes(item_digest), delta),
+        )
+
+    @staticmethod
+    def _delivery_delta_full(old_payload):
+        return b"F" + (bytes(old_payload) if old_payload is not None else b"")
+
+    @staticmethod
+    def _delivery_delta_ranges(edits):
+        """Reverse delta for a patch: the ``(offset, before)`` byte ranges."""
+        packed = bytearray(b"R")
+        packed += struct.pack(">H", len(edits))
+        for offset, before in edits:
+            packed += struct.pack(">QI", offset, len(before))
+            packed += before
+        return bytes(packed)
+
+    @staticmethod
+    def _apply_delivery_delta(payload, delta):
+        """Apply one reverse delta to ``payload`` (a bytearray) and return the
+        resulting body.  Range deltas mutate in place; a full delta replaces
+        the whole body.  Anything unparseable raises DamagedRecord."""
+        if not isinstance(delta, (bytes, bytearray)) or len(delta) < 1:
+            raise DamagedRecord("delivery delta is missing or truncated")
+        view = bytes(delta)
+        tag, body = view[:1], view[1:]
+        if tag == b"F":
+            return bytearray(body)
+        if tag != b"R":
+            raise DamagedRecord("delivery delta has an unknown format")
+        try:
+            (count,) = struct.unpack(">H", body[:2])
+            pos = 2
+            for _ in range(count):
+                offset, length = struct.unpack(">QI", body[pos:pos + 12])
+                pos += 12
+                piece = body[pos:pos + length]
+                pos += length
+                if len(piece) != length or offset + length > len(payload):
+                    raise DamagedRecord("delivery delta is truncated or out of range")
+                payload[offset:offset + length] = piece
+            if pos != len(body):
+                raise DamagedRecord("delivery delta has trailing bytes")
+        except struct.error as exc:
+            raise DamagedRecord("delivery delta is unparseable") from exc
+        return payload
+
+    def enable_delivery(self, name, consumers):
+        """Bind ``name`` to two-party delivery and return None.
+
+        The revision current at this moment becomes both consumers' first
+        queue item.  Only one name per library may be bound; retrying with
+        the same name and the same two consumers is a no-op that never resets
+        anyone's progress.  Bad parameters, a non-writable role or a
+        conflicting existing binding raise ValueError, an unknown name raises
+        KeyError, and a payload that fails verification raises
+        DamagedRecord.
+        """
+        if not isinstance(name, str) \
+                or not 1 <= len(name.encode("utf-8")) <= MAX_DELIVERY_NAME_BYTES:
+            raise ValueError("delivery name must be 1 to 128 UTF-8 bytes")
+        pair = self._validate_delivery_consumers(consumers)
+        self._require_writable()
+        with self.writer() as db:
+            self._check_writable_in(db)
+            row = db.execute(
+                "SELECT name, consumer_a, consumer_b FROM delivery_state WHERE id = 1"
+            ).fetchone()
+            if row is not None:
+                if row[0] == name and [row[1], row[2]] == pair:
+                    return None
+                    # Retry of the identical binding: progress is untouched.
+                raise ValueError(
+                    "this library already has a different delivery binding"
+                )
+            revision, payload, expected = self.record(db, name)
+            if not isinstance(expected, (bytes, bytearray)) or len(expected) != 32:
+                raise DamagedRecord(f"record {name!r} has no valid original digest")
+            expected = bytes(expected)
+            payload = bytes(payload)
+            if digest(payload) != expected:
+                raise DamagedRecord(f"record {name!r} failed verification")
+            if not 1 <= len(payload) <= MAX_DELIVERY_PAYLOAD_BYTES:
+                raise ValueError("delivery payloads must be 1 byte to 8 MiB")
+            db.execute(
+                "INSERT INTO delivery_state (id, name, consumer_a, consumer_b) "
+                "VALUES (1, ?, ?, ?)",
+                (name, pair[0], pair[1]),
+            )
+            db.execute(
+                "INSERT INTO delivery_items (name, revision, digest, delta) "
+                "VALUES (?, ?, ?, NULL)",
+                (name, revision, expected),
+            )
+            db.executemany(
+                "INSERT INTO delivery_progress (name, consumer, acked_revision) "
+                "VALUES (?, ?, ?)",
+                [(name, pair[0], revision - 1), (name, pair[1], revision - 1)],
+            )
+        return None
+
+    def next_delivery(self, name, consumer):
+        """Return ``consumer``'s oldest unconfirmed ``(revision, payload)``.
+
+        Repeated calls return the same revision with its original payload
+        even after later commits; the reconstructed body is verified against
+        the item's original digest before it is handed out (DamagedRecord on
+        failure).  Returns None when nothing is pending.  An unbound name or
+        consumer raises ValueError.
+        """
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN")
+            consumer_a, consumer_b = self._delivery_binding_in(db, name)
+            if consumer not in (consumer_a, consumer_b):
+                raise ValueError(f"consumer {consumer!r} is not bound for {name!r}")
+            acked = db.execute(
+                "SELECT acked_revision FROM delivery_progress "
+                "WHERE name = ? AND consumer = ?",
+                (name, consumer),
+            ).fetchone()[0]
+            item = db.execute(
+                "SELECT revision, digest FROM delivery_items "
+                "WHERE name = ? AND revision > ? ORDER BY revision ASC LIMIT 1",
+                (name, acked),
+            ).fetchone()
+            if item is None:
+                return None
+            target_revision, target_digest = item
+            current_revision, payload, _current_digest = self.record(db, name)
+            # Every revision between the target and the current head must be
+            # queued with its reverse delta; the queue is contiguous by
+            # construction and this re-check proves it on every pickup.
+            rows = db.execute(
+                "SELECT revision, delta FROM delivery_items "
+                "WHERE name = ? AND revision > ? ORDER BY revision DESC",
+                (name, target_revision),
+            ).fetchall()
+        if len(rows) != current_revision - target_revision:
+            raise DamagedRecord(f"delivery queue for {name!r} is missing revisions")
+        body = bytearray(payload)
+        for index, (delta_revision, delta) in enumerate(rows):
+            if delta_revision != current_revision - index:
+                raise DamagedRecord(f"delivery queue for {name!r} is missing revisions")
+            body = self._apply_delivery_delta(body, delta)
+        body = bytes(body)
+        if digest(body) != bytes(target_digest):
+            raise DamagedRecord(f"delivery payload for {name!r} failed verification")
+        return target_revision, body
+
+    def ack_delivery(self, name, consumer, revision):
+        """Confirm ``consumer``'s next queue item and return None.
+
+        Only the consumer's immediate next revision may be confirmed;
+        retrying the most recent confirmation is a no-op.  Anything else --
+        an unbound name or consumer, a skipped, repeated-older or not yet
+        pending revision -- raises ValueError.  Once both parties have
+        confirmed a revision its item is removed, freeing its slot.  The
+        confirmation is durable before this call returns, so an immediate
+        force-stop cannot lose it.
+        """
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+            raise ValueError("revision must be a positive integer")
+        with self.writer() as db:
+            consumer_a, consumer_b = self._delivery_binding_in(db, name)
+            if consumer not in (consumer_a, consumer_b):
+                raise ValueError(f"consumer {consumer!r} is not bound for {name!r}")
+            acked = db.execute(
+                "SELECT acked_revision FROM delivery_progress "
+                "WHERE name = ? AND consumer = ?",
+                (name, consumer),
+            ).fetchone()[0]
+            if revision == acked:
+                return None
+            if revision != acked + 1:
+                raise ValueError("delivery confirmations must not skip revisions")
+            if db.execute(
+                "SELECT 1 FROM delivery_items WHERE name = ? AND revision = ?",
+                (name, revision),
+            ).fetchone() is None:
+                raise ValueError(f"revision {revision} is not pending delivery")
+            db.execute(
+                "UPDATE delivery_progress SET acked_revision = ? "
+                "WHERE name = ? AND consumer = ?",
+                (revision, name, consumer),
+            )
+            # A slot frees only once BOTH parties moved past a revision; one
+            # party's confirmation alone never does.
+            db.execute(
+                "DELETE FROM delivery_items WHERE name = ? AND revision <= "
+                "(SELECT MIN(acked_revision) FROM delivery_progress WHERE name = ?)",
+                (name, name),
+            )
+        return None
 
     # ------------------------------------------------------------------
     # Archive export / verification / retirement / archive repair
