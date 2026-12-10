@@ -15,14 +15,33 @@ directory on an external disk.  The archive is self-verifying:
   freed pages.
 * ``repair_from_archive`` restores a damaged current payload from a verified
   archive without rebuilding the local witness.
+
+The store also replicates a whole library (up to 128 names of 1-128 UTF-8
+bytes each, payloads up to 256 KiB) from a writable source to a read-only
+standby over a single self-contained byte-packet chain:
+
+* ``Store(path, standby=True)`` creates an empty standby; a fresh library
+  defaults to a source and reopening keeps the stored role.
+* ``make_delta(base=None)`` on the source returns ``(cut, packet)``; each
+  new packet advances the chain to the complete committed state at some
+  instant of the call, and re-requesting with the just-issued packet's own
+  base returns the identical ``(cut, packet)``.
+* ``apply_delta(packet, ready=None)`` on the standby stages the new point
+  durably, calls ``ready()`` once while readers still see the old point,
+  and publishes only after the callback returns.
+* ``seal_source()`` permanently stops source writes; the next issued
+  packet is the final one, and only a standby that accepted that final
+  packet can ``promote(cut)`` to an independent writable library.
 """
 
 import hashlib
+import hmac
 import json
 import os
 import sqlite3
 import struct
 import tempfile
+import threading
 import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -31,6 +50,19 @@ from pathlib import Path
 
 MAX_ARCHIVE_NAMES = 8
 MAX_PAYLOAD_BYTES = 256 * 1024
+
+# Whole-library sync (source -> standby packet chain) limits.
+MAX_SYNC_NAMES = 128
+MAX_SYNC_NAME_BYTES = 128
+
+ROLE_SOURCE = "source"
+ROLE_STANDBY = "standby"
+ROLE_PRIMARY = "primary"
+
+_PACKET_MAGIC = b"QDP1"
+_PACKET_FORMAT = "qd-sync-packet/1"
+_STATE_SYNCING = "syncing"
+_STATE_PUBLISHED = "published"
 
 STATE_FILE = "archive-batch-state.json"
 MANIFEST_FILE = "archive-manifest.json"
@@ -203,8 +235,10 @@ def _directory_key(directory):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, standby=False):
         self.path = path
+        self._sync_lock = threading.Lock()   # serializes make_delta / seal_source
+        self._apply_lock = threading.Lock()  # serializes apply_delta / promote
         with closing(self.connect()) as db:
             mode, = db.execute("PRAGMA journal_mode=WAL").fetchone()
             if mode != "wal":
@@ -225,7 +259,66 @@ class Store:
                     created_at REAL NOT NULL,
                     completed_at REAL
                 );
+                CREATE TABLE IF NOT EXISTS store_meta (
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sync_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    cut TEXT NOT NULL,
+                    packet BLOB NOT NULL,
+                    state TEXT NOT NULL
+                );
             """)
+            row = db.execute("SELECT value FROM store_meta WHERE key = 'role'").fetchone()
+            if row is None:
+                # A fresh library becomes a writable source by default;
+                # standby=True creates an empty replica instead.  An existing
+                # library without a stored role predates replication support
+                # and keeps its original writable-source behavior.
+                legacy = db.execute("SELECT 1 FROM records LIMIT 1").fetchone() is not None
+                if standby and legacy:
+                    raise ValueError("a non-empty existing library cannot become a standby")
+                role = ROLE_SOURCE if legacy else (ROLE_STANDBY if standby else ROLE_SOURCE)
+                with db:
+                    db.execute("INSERT INTO store_meta VALUES ('role', ?)", (role,))
+            elif standby and row[0] != ROLE_STANDBY:
+                raise ValueError(f"this library's stored role is {row[0]!r}, not 'standby'")
+
+    @staticmethod
+    def _meta_in(db, key):
+        row = db.execute("SELECT value FROM store_meta WHERE key = ?", (key,)).fetchone()
+        return None if row is None else row[0]
+
+    @staticmethod
+    def _set_meta_in(db, key, value):
+        db.execute(
+            "INSERT INTO store_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+    def _meta(self, key):
+        with closing(self.connect()) as db:
+            return self._meta_in(db, key)
+
+    def _role(self):
+        return self._meta("role")
+
+    @classmethod
+    def _check_writable_in(cls, db):
+        """Only a writable role may write: an unsealed source, or a standby
+        that has been promoted.  Sealed sources and following standbys
+        reject writes with ValueError."""
+        role = cls._meta_in(db, "role")
+        if role == ROLE_PRIMARY:
+            return
+        if role == ROLE_SOURCE and cls._meta_in(db, "sealed") is None:
+            return
+        raise ValueError("this library is not in a writable role")
+
+    def _require_writable(self):
+        with closing(self.connect()) as db:
+            self._check_writable_in(db)
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=5)
@@ -239,7 +332,9 @@ class Store:
             yield db
 
     def put(self, name, payload):
+        self._require_writable()
         with self.writer() as db:
+            self._check_writable_in(db)
             current = db.execute("SELECT revision FROM records WHERE name = ?", (name,)).fetchone()
             revision = 1 if current is None else current[0] + 1
             db.execute("REPLACE INTO records VALUES (?, ?, ?, ?)", (name, revision, payload, digest(payload)))
@@ -277,7 +372,9 @@ class Store:
             return Ticket(name, revision, payload, expected)
 
     def repair(self, ticket):
+        self._require_writable()
         with self.writer() as db:
+            self._check_writable_in(db)
             state = self.record(db, ticket.name)
             if state != (ticket.revision, ticket.observed, ticket.digest) or digest(state[1]) == state[2]:
                 raise StaleRepair("record changed since inspection")
@@ -621,11 +718,13 @@ class Store:
         the same arguments returns 0 without double counting.  Any
         verification/state rejection happens before a single row is changed.
         """
+        self._require_writable()
         self.read_archive(directory, expected)
         checklist = _normalize_expected(expected)
 
         deleted = 0
         with self.writer() as db:
+            self._check_writable_in(db)
             # Confirm the whole sealed group still equals the live revisions
             # and their original digests before touching any witness.
             for name, (revision, original_digest) in checklist.items():
@@ -668,6 +767,7 @@ class Store:
         The archive entry must match the target's current revision and
         original digest.  The local witness table is not rebuilt.
         """
+        self._require_writable()
         if not isinstance(name, str) or not name:
             raise DamagedRecord("repair target name is invalid")
         verified = self.read_archive(directory, expected)
@@ -678,6 +778,7 @@ class Store:
         wanted_revision, wanted_digest = checklist[name]
 
         with self.writer() as db:
+            self._check_writable_in(db)
             try:
                 current_revision, current_payload, current_digest = self.record(db, name)
             except KeyError as exc:
@@ -693,3 +794,505 @@ class Store:
                 (archived_payload, name),
             )
         return revision, archived_payload
+
+    # ------------------------------------------------------------------
+    # Whole-library sync: source packet chain, standby follow, promotion
+    # ------------------------------------------------------------------
+    #
+    # A source maintains ONE packet chain.  ``make_delta`` returns
+    # ``(cut, packet)`` where the packet is a self-contained delta against
+    # the state at ``base``: applying it needs nothing but the packet bytes
+    # and a standby that sits at the base cut.  The cut names the complete
+    # committed state the packet advances to.  The most recently issued
+    # packet and the base state it was diffed against are persisted, so a
+    # retry with the just-issued packet's base returns the identical
+    # ``(cut, packet)`` even across writes and reopening.
+
+    @staticmethod
+    def _new_cut():
+        return f"{time.time_ns():016x}-{os.urandom(8).hex()}"
+
+    @staticmethod
+    def _validate_sync_scope(state):
+        """Reject libraries outside the whole-library sync scope."""
+        if len(state) > MAX_SYNC_NAMES:
+            raise ValueError(
+                f"library holds {len(state)} names, beyond the {MAX_SYNC_NAMES}-name sync scope"
+            )
+        for name, entry in state.items():
+            name_bytes = name.encode("utf-8")
+            if not 1 <= len(name_bytes) <= MAX_SYNC_NAME_BYTES:
+                raise ValueError(f"record {name!r} name is outside the 1-128 byte sync scope")
+            if len(entry["payload"]) > MAX_PAYLOAD_BYTES:
+                raise ValueError(f"record {name!r} payload exceeds 256 KiB")
+
+    @staticmethod
+    def _hash_or_none(payload):
+        return None if payload is None else digest(payload)
+
+    def _sync_state_snapshot(self, db):
+        """Read the committed sync state inside ``db``'s transaction.
+
+        Returns ``{name: entry}`` in name order where an entry carries the
+        revision, original digest, current payload, the same-revision
+        witness payload (or None) and content hashes used for diffing.
+        """
+        state = {}
+        rows = db.execute(
+            "SELECT name, revision, payload, digest FROM records ORDER BY name"
+        ).fetchall()
+        for name, revision, payload, original_digest in rows:
+            witness_row = db.execute(
+                "SELECT payload FROM witnesses WHERE name = ? AND revision = ?",
+                (name, revision),
+            ).fetchone()
+            witness = None if witness_row is None else bytes(witness_row[0])
+            payload = bytes(payload)
+            state[name] = {
+                "revision": revision,
+                "digest": bytes(original_digest),
+                "payload": payload,
+                "witness": witness,
+                "payload_hash": digest(payload),
+                "witness_hash": self._hash_or_none(witness),
+            }
+        return state
+
+    @staticmethod
+    def _encode_packet(identity, secret, epoch, base, cut, final, changes):
+        records = [
+            {
+                "name": name,
+                "rev": entry["revision"],
+                "dig": entry["digest"].hex(),
+                "pay": entry["payload"].hex(),
+                "wit": None if entry["witness"] is None else entry["witness"].hex(),
+            }
+            for name, entry in changes.items()
+        ]
+        manifest = {
+            "format": _PACKET_FORMAT,
+            "source": identity,
+            "key": secret.hex(),
+            "epoch": epoch,
+            "base": base,
+            "cut": cut,
+            "final": bool(final),
+            "changes": records,
+        }
+        body = json.dumps(manifest, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":")).encode("utf-8")
+        body_hash = hashlib.sha256(body).digest()
+        header = (
+            _PACKET_MAGIC
+            + struct.pack(">I", len(body))
+            + body_hash
+            + hmac.new(secret, body_hash, hashlib.sha256).digest()
+        )
+        return header + body
+
+    @staticmethod
+    def _decode_packet(packet):
+        """Parse and integrity-check a packet; raise ValueError on any flaw.
+
+        Returns a dict with the chain fields, the authenticated ``changes``
+        mapping, the raw ``tag`` and the ``body_hash`` for binding checks.
+        """
+        try:
+            if not isinstance(packet, (bytes, bytearray)):
+                raise ValueError("sync packet must be bytes")
+            packet = bytes(packet)
+            if len(packet) < 72:
+                raise ValueError("sync packet is truncated")
+            if packet[:4] != _PACKET_MAGIC:
+                raise ValueError("sync packet magic mismatch")
+            (body_len,) = struct.unpack(">I", packet[4:8])
+            body_hash = packet[8:40]
+            tag = packet[40:72]
+            body = packet[72:]
+            if len(body) != body_len:
+                raise ValueError("sync packet length mismatch")
+            if hashlib.sha256(body).digest() != body_hash:
+                raise ValueError("sync packet body checksum mismatch")
+            manifest = json.loads(body.decode("utf-8"))
+            if not isinstance(manifest, dict) or manifest.get("format") != _PACKET_FORMAT:
+                raise ValueError("sync packet format is unsupported")
+            identity = manifest["source"]
+            key_hex = manifest["key"]
+            epoch = manifest["epoch"]
+            base = manifest["base"]
+            cut = manifest["cut"]
+            final = manifest["final"]
+            records = manifest["changes"]
+            if not isinstance(identity, str) or not identity:
+                raise ValueError("sync packet source identity is invalid")
+            secret = bytes.fromhex(key_hex)
+            if len(secret) != 32:
+                raise ValueError("sync packet chain key is invalid")
+            expected_tag = hmac.new(secret, body_hash, hashlib.sha256).digest()
+            if not hmac.compare_digest(tag, expected_tag):
+                raise ValueError("sync packet authentication tag mismatch")
+            if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 1:
+                raise ValueError("sync packet epoch is invalid")
+            if base is not None and (not isinstance(base, str) or not base):
+                raise ValueError("sync packet base cut is invalid")
+            if not isinstance(cut, str) or not cut:
+                raise ValueError("sync packet cut is invalid")
+            if not isinstance(final, bool):
+                raise ValueError("sync packet final flag is invalid")
+            if not isinstance(records, list) or len(records) > MAX_SYNC_NAMES:
+                raise ValueError("sync packet change set is outside the sync scope")
+            changes = {}
+            for item in records:
+                name = item["name"]
+                revision = item["rev"]
+                item_digest = bytes.fromhex(item["dig"])
+                payload = bytes.fromhex(item["pay"])
+                witness_hex = item["wit"]
+                witness = None if witness_hex is None else bytes.fromhex(witness_hex)
+                if not isinstance(name, str):
+                    raise ValueError("sync packet record name is invalid")
+                name_bytes = name.encode("utf-8")
+                if not 1 <= len(name_bytes) <= MAX_SYNC_NAME_BYTES:
+                    raise ValueError("sync packet record name is outside the sync scope")
+                if name in changes:
+                    raise ValueError("sync packet repeats a record name")
+                if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+                    raise ValueError("sync packet record revision is invalid")
+                if len(item_digest) != 32:
+                    raise ValueError("sync packet record digest is invalid")
+                if len(payload) > MAX_PAYLOAD_BYTES:
+                    raise ValueError("sync packet record payload exceeds 256 KiB")
+                changes[name] = {
+                    "revision": revision,
+                    "digest": item_digest,
+                    "payload": payload,
+                    "witness": witness,
+                }
+        except ValueError:
+            raise
+        except (TypeError, KeyError, AttributeError, UnicodeDecodeError) as exc:
+            raise ValueError("sync packet is unparseable") from exc
+        return {
+            "source": identity,
+            "secret": secret,
+            "epoch": epoch,
+            "base": base,
+            "cut": cut,
+            "final": final,
+            "changes": changes,
+        }
+
+    def _connect_sync(self):
+        """Open the source's sidecar sync database, creating it if needed.
+
+        The packet chain lives outside the main database file so that
+        ``make_delta`` never needs the main database write lock: a hovering
+        uncommitted writer on the library cannot block or delay the next
+        packet, and never leaks into it either.
+        """
+        db = sqlite3.connect(os.fspath(self.path) + ".sync", timeout=5)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=FULL")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS sync_meta (
+                key TEXT PRIMARY KEY, value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS sync_chain (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                cut TEXT NOT NULL,
+                base_cut TEXT NOT NULL,
+                packet BLOB NOT NULL,
+                final INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS sync_base (
+                name TEXT PRIMARY KEY,
+                revision INTEGER NOT NULL,
+                digest BLOB NOT NULL,
+                payload_hash BLOB NOT NULL,
+                witness_hash BLOB
+            );
+        """)
+        return db
+
+    @staticmethod
+    def _sync_meta_in(sdb, key):
+        row = sdb.execute("SELECT value FROM sync_meta WHERE key = ?", (key,)).fetchone()
+        return None if row is None else row[0]
+
+    @staticmethod
+    def _set_sync_meta_in(sdb, key, value):
+        sdb.execute(
+            "INSERT INTO sync_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+
+    def _issue_packet(self, sdb, base, final, state):
+        """Build and durably persist the next chain packet.
+
+        ``sdb`` holds an open write transaction on the sync database, so
+        the stored packet and the new diff base commit atomically.
+        ``state`` is the committed library snapshot this packet advances
+        to.  Returns ``(cut, packet)``.
+        """
+        identity = self._sync_meta_in(sdb, "source_identity")
+        secret_hex = self._sync_meta_in(sdb, "sync_secret")
+        epoch_stored = self._sync_meta_in(sdb, "chain_epoch")
+        if identity is None:
+            identity = os.urandom(16).hex()
+            secret_hex = os.urandom(32).hex()
+            epoch = 1
+            self._set_sync_meta_in(sdb, "source_identity", identity)
+            self._set_sync_meta_in(sdb, "sync_secret", secret_hex)
+            self._set_sync_meta_in(sdb, "chain_epoch", "1")
+        else:
+            epoch = int(epoch_stored) + 1
+            self._set_sync_meta_in(sdb, "chain_epoch", str(epoch))
+
+        base_rows = sdb.execute(
+            "SELECT name, revision, digest, payload_hash, witness_hash FROM sync_base"
+        ).fetchall()
+        base_map = {row[0]: tuple(row[1:]) for row in base_rows}
+        changes = {}
+        for name, entry in state.items():
+            previous = base_map.get(name)
+            if previous is None or previous != (
+                entry["revision"], entry["digest"], entry["payload_hash"], entry["witness_hash"]
+            ):
+                changes[name] = entry
+
+        cut = self._new_cut()
+        packet = self._encode_packet(
+            identity, bytes.fromhex(secret_hex), epoch, base, cut, final, changes
+        )
+        sdb.execute("DELETE FROM sync_base")
+        sdb.executemany(
+            "INSERT INTO sync_base (name, revision, digest, payload_hash, witness_hash) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [
+                (name, entry["revision"], entry["digest"], entry["payload_hash"],
+                 entry["witness_hash"])
+                for name, entry in state.items()
+            ],
+        )
+        sdb.execute(
+            "INSERT INTO sync_chain (id, cut, base_cut, packet, final) VALUES (1, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET cut=excluded.cut, base_cut=excluded.base_cut, "
+            "packet=excluded.packet, final=excluded.final",
+            (cut, "" if base is None else base, packet, 1 if final else 0),
+        )
+        return cut, packet
+
+    def _snapshot_for_sync(self):
+        """Read the committed library state and seal flag in one consistent
+        read transaction.  WAL readers never block behind a writer, so a
+        hovering uncommitted write transaction is simply invisible here."""
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            try:
+                sealed = self._meta_in(db, "sealed") is not None
+                state = self._sync_state_snapshot(db)
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        return sealed, state
+
+    def _make_delta_locked(self, sdb, base):
+        chain = sdb.execute(
+            "SELECT cut, base_cut, packet FROM sync_chain WHERE id = 1"
+        ).fetchone()
+        if chain is not None and base == (chain[1] or None):
+            # Retry of the just-issued packet: identical reply, no new
+            # state, even after more writes or a reopen.
+            return chain[0], bytes(chain[2])
+        if self._sync_meta_in(sdb, "final_base") is not None:
+            # The chain is complete; only the final packet's own retry
+            # (handled above) remains legal.
+            raise ValueError("the source is sealed; only the final packet may be re-issued")
+        sealed, state = self._snapshot_for_sync()
+        expected = None if chain is None else chain[0]
+        if base != expected:
+            if sealed:
+                raise ValueError(
+                    "the sealed source's final packet must continue from the latest cut"
+                )
+            raise ValueError("base must be None for the first packet or the latest issued cut")
+        self._validate_sync_scope(state)
+        cut, packet = self._issue_packet(sdb, base, sealed, state)
+        if sealed:
+            # This packet is the final one; it reflects every write
+            # confirmed before the seal.
+            self._set_sync_meta_in(sdb, "final_base", "" if base is None else base)
+            self._set_sync_meta_in(sdb, "final_cut", cut)
+        return cut, packet
+
+    def make_delta(self, base=None):
+        """Return ``(cut, packet)`` advancing this source's packet chain.
+
+        The first packet uses ``base=None``; every later packet continues
+        from the cut the standby just accepted.  Each new packet moves the
+        chain to the complete committed state at some instant of this call.
+        Re-requesting with the just-issued packet's own base returns the
+        identical ``(cut, packet)``, even after more writes or a reopen;
+        any other base raises ValueError.  Once the source is sealed, the
+        next issued packet is the final one and only it may be re-issued.
+        """
+        if base is not None and (not isinstance(base, str) or not base):
+            raise ValueError("base must be None or a non-empty cut string")
+        if self._role() != ROLE_SOURCE:
+            raise ValueError("only a source library can issue sync packets")
+        with self._sync_lock:
+            with closing(self._connect_sync()) as sdb, sdb:
+                sdb.execute("BEGIN IMMEDIATE")
+                return self._make_delta_locked(sdb, base)
+
+    def seal_source(self):
+        """Permanently stop writes on this source; safe to retry.
+
+        After sealing, ``make_delta`` may issue exactly one final packet
+        (reflecting every write confirmed before the seal) and then only
+        re-issue it.  The seal survives force-stops and reopening.
+        """
+        if self._role() != ROLE_SOURCE:
+            raise ValueError("only a source library can be sealed")
+        with self._sync_lock:
+            with closing(self.connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                if self._meta_in(db, "sealed") is None:
+                    self._set_meta_in(db, "sealed", str(time.time()))
+        return None
+
+    def apply_delta(self, packet, *, ready=None):
+        """Accept the next packet of the bound source chain.
+
+        The new point is staged durably, ``ready()`` is invoked exactly
+        once while readers still see the previous point, and the new point
+        is published only after the callback returns; a force-stop before
+        publishing therefore reopens on the old point.  Returns the
+        packet's cut.  Re-applying the most recently accepted packet
+        returns its cut again without invoking ``ready``.  Packets from
+        another source, out of order, truncated or altered raise
+        ValueError and leave the current read point untouched.
+        """
+        if self._role() != ROLE_STANDBY:
+            raise ValueError("only a standby library can apply sync packets")
+        if ready is not None and not callable(ready):
+            raise ValueError("ready must be a callable")
+        with self._apply_lock:
+            with closing(self.connect()) as db:
+                pending = db.execute(
+                    "SELECT cut, packet, state FROM sync_state WHERE id = 1"
+                ).fetchone()
+            if (
+                pending is not None
+                and isinstance(packet, (bytes, bytearray))
+                and bytes(packet) == bytes(pending[1])
+            ):
+                # Byte-identical retry of the most recently accepted
+                # packet: answer its cut again without another callback.
+                if pending[2] == _STATE_PUBLISHED:
+                    return pending[0]
+                # A previous attempt staged this packet but was stopped
+                # before publishing; its callback already fired once, so
+                # finish publishing without invoking it again.
+                info = self._decode_packet(packet)
+                with closing(self.connect()) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    row = db.execute(
+                        "SELECT state FROM sync_state WHERE id = 1"
+                    ).fetchone()
+                    if row is not None and row[0] == _STATE_SYNCING:
+                        self._publish_packet(db, info)
+                        db.execute(
+                            "UPDATE sync_state SET state = ? WHERE id = 1",
+                            (_STATE_PUBLISHED,),
+                        )
+                return pending[0]
+            info = self._decode_packet(packet)
+            with closing(self.connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                bound_identity = self._meta_in(db, "source_identity")
+                bound_secret = self._meta_in(db, "sync_secret")
+                if bound_identity is not None and (
+                    info["source"] != bound_identity
+                    or info["secret"].hex() != bound_secret
+                ):
+                    raise ValueError("sync packet comes from a different source")
+                expected_epoch = int(self._meta_in(db, "chain_epoch") or "0") + 1
+                if info["epoch"] != expected_epoch:
+                    raise ValueError("sync packet is out of order for this chain")
+                if info["base"] != self._meta_in(db, "current_cut"):
+                    raise ValueError("sync packet does not continue the accepted chain")
+                if bound_identity is None:
+                    # The first packet binds this standby to its source.
+                    self._set_meta_in(db, "source_identity", info["source"])
+                    self._set_meta_in(db, "sync_secret", info["secret"].hex())
+                db.execute(
+                    "INSERT INTO sync_state (id, cut, packet, state) VALUES (1, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET cut=excluded.cut, "
+                    "packet=excluded.packet, state=excluded.state",
+                    (info["cut"], bytes(packet), _STATE_SYNCING),
+                )
+            # The staged point is durable; readers still see the old point.
+            if ready is not None:
+                ready()
+            with closing(self.connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT cut, state FROM sync_state WHERE id = 1").fetchone()
+                if row is None or row[0] != info["cut"]:
+                    raise RuntimeError("staged sync point was disturbed while publishing")
+                if row[1] == _STATE_SYNCING:
+                    self._publish_packet(db, info)
+                    db.execute("UPDATE sync_state SET state = ? WHERE id = 1", (_STATE_PUBLISHED,))
+            return info["cut"]
+
+    def _publish_packet(self, db, info):
+        """Apply the staged packet's changes; ``db`` holds a write txn."""
+        for name, entry in info["changes"].items():
+            db.execute(
+                "REPLACE INTO records (name, revision, payload, digest) VALUES (?, ?, ?, ?)",
+                (name, entry["revision"], entry["payload"], entry["digest"]),
+            )
+            db.execute("DELETE FROM witnesses WHERE name = ?", (name,))
+            if entry["witness"] is not None:
+                db.execute(
+                    "INSERT INTO witnesses (name, revision, payload) VALUES (?, ?, ?)",
+                    (name, entry["revision"], entry["witness"]),
+                )
+        self._set_meta_in(db, "current_cut", info["cut"])
+        self._set_meta_in(db, "chain_epoch", str(info["epoch"]))
+        if info["final"]:
+            self._set_meta_in(db, "final_cut", info["cut"])
+
+    def promote(self, cut):
+        """Promote this standby to an independent writable library.
+
+        Only the accepted final packet's read point may be promoted:
+        ``cut`` must name the source's final cut, already published here.
+        Success returns None and is safely retryable with the same cut;
+        anything else raises ValueError.  Afterwards this library writes
+        on its own, with revisions continuing from the accepted ones.
+        """
+        if not isinstance(cut, str) or not cut:
+            raise ValueError("promote requires the non-empty cut of the accepted final packet")
+        with self._apply_lock:
+            role = self._role()
+            if role == ROLE_PRIMARY:
+                if cut == self._meta("promoted_cut"):
+                    return None
+                raise ValueError("cut does not match this library's promotion point")
+            if role != ROLE_STANDBY:
+                raise ValueError("only a standby library can be promoted")
+            with closing(self.connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                final_cut = self._meta_in(db, "final_cut")
+                current_cut = self._meta_in(db, "current_cut")
+                if final_cut is None or current_cut != final_cut:
+                    raise ValueError("the source's final packet has not been accepted yet")
+                if cut != current_cut:
+                    raise ValueError("cut does not name the accepted final read point")
+                self._set_meta_in(db, "role", ROLE_PRIMARY)
+                self._set_meta_in(db, "promoted_cut", cut)
+        return None
