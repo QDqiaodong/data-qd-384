@@ -1,5 +1,18 @@
 """A SQLite WAL record store with revision-bound repair evidence.
 
+Large records can also change hands without ever materializing in memory:
+``Store.put_stream(name, base_revision, chunks, *, size, expected_digest)``
+commits a body of up to 64 MiB delivered as a one-shot stream of chunks of
+up to 256 KiB, spooling the input to a private staging file while other
+reads and writes continue, and publishing body, digest, revision and
+same-revision witness as one atomic replacement once the stream reaches
+EOF at exactly the declared size with a matching SHA-256 and the base
+revision still matches the authoritative one.  ``Store.open_stream(name)``
+pins one committed revision in a read snapshot, independently re-verifies
+the whole body against the stored digest before handing anything out, and
+then yields a bounded ``read(n)`` reader that keeps serving the verified
+revision even if other processes overwrite the name.
+
 Two proofreaders can edit different byte ranges of the same record through
 ``Store.patch(name, base_revision, edits, *, ready=None)`` instead of
 round-tripping a full replacement body.  A patch carries only the changed
@@ -68,6 +81,12 @@ MAX_PATCH_EDITS = 16
 MAX_PATCH_TOTAL_BYTES = 64 * 1024
 MAX_PATCH_AGE = 32
 
+# Chunked streaming hand-over (Store.put_stream / Store.open_stream) limits.
+MAX_STREAM_NAME_BYTES = 128
+MAX_STREAM_CHUNK_BYTES = 256 * 1024
+MAX_STREAM_PAYLOAD_BYTES = 64 * 1024 * 1024
+_STREAM_COPY_CHUNK = 1024 * 1024
+
 # Whole-library sync (source -> standby packet chain) limits.
 MAX_SYNC_NAMES = 128
 MAX_SYNC_NAME_BYTES = 128
@@ -103,6 +122,31 @@ class Ticket:
     revision: int
     observed: bytes
     digest: bytes
+
+
+class _StreamReader:
+    """Bounded ordered reader over one verified record snapshot.
+
+    Wraps an open read-only incremental BLOB whose transaction stays pinned
+    by ``Store.open_stream`` for the whole context.  Each ``read(n)``
+    requests between 1 byte and 256 KiB and returns up to ``n`` bytes in
+    order, ``b""`` once the body is exhausted.
+    """
+
+    def __init__(self, blob):
+        self._blob = blob
+        self._closed = False
+
+    def read(self, n):
+        if isinstance(n, bool) or not isinstance(n, int) \
+                or not 1 <= n <= MAX_STREAM_CHUNK_BYTES:
+            raise ValueError("stream reads must request 1 byte to 256 KiB")
+        if self._closed:
+            raise ValueError("the stream reader is closed")
+        return self._blob.read(n)
+
+    def close(self):
+        self._closed = True
 
 
 def digest(payload):
@@ -873,6 +917,256 @@ class Store:
             (name, packed),
         )
         return new_revision
+
+    # ------------------------------------------------------------------
+    # Chunked streaming hand-over of whole records
+    # ------------------------------------------------------------------
+    #
+    # A collection device hands a large body over in fixed-size chunks
+    # through ``put_stream``; a verifier drains a committed body through
+    # ``open_stream``.  Neither side ever holds the whole record in memory:
+    #
+    # * ``put_stream`` spools the incoming chunks into a private staging
+    #   file next to the library while hashing them, holding NO database
+    #   lock, so ``read()``/``put()``/``patch()`` keep serving while the
+    #   source is paused.  Only once the source reaches EOF at exactly the
+    #   declared ``size`` with a matching SHA-256 does a short write
+    #   transaction re-check ``base_revision`` against the authoritative
+    #   revision and install body, digest, revision and same-revision
+    #   witness as one atomic full replacement (invalidating older edit
+    #   sheets exactly like ``put()``).  A disconnect, a rejection or a
+    #   process exit before that commit leaves every confirmed result
+    #   untouched; the staged bytes are never visible to readers.
+    # * ``open_stream`` pins one committed revision in a WAL read
+    #   transaction, independently re-hashes the ENTIRE body against the
+    #   stored digest before handing anything out, and only then yields a
+    #   bounded reader.  The pinned snapshot keeps the verified revision
+    #   readable even if other processes overwrite the name afterwards.
+
+    def put_stream(self, name, base_revision, chunks, *, size, expected_digest):
+        """Commit a whole record delivered as a one-shot chunk stream.
+
+        ``chunks`` is iterated exactly once; each chunk must be 1 byte to
+        256 KiB of bytes and the stream must total exactly ``size`` bytes
+        (1 byte to 64 MiB) whose SHA-256 equals ``expected_digest``.
+        ``base_revision`` is the revision the caller observed (0 when the
+        name should not exist yet) and is judged against the authoritative
+        revision at commit time.  Returns the new revision.  Raises
+        ValueError for bad arguments, a non-writable role, illegal chunks
+        or a length mismatch, DamagedRecord for a content digest mismatch,
+        and StaleRepair when the base no longer matches at commit time;
+        exceptions raised by the source itself propagate unchanged.
+        """
+        if not isinstance(name, str):
+            raise ValueError("stream name must be a string")
+        if not 1 <= len(name.encode("utf-8")) <= MAX_STREAM_NAME_BYTES:
+            raise ValueError("stream name must be 1 to 128 UTF-8 bytes")
+        if isinstance(base_revision, bool) or not isinstance(base_revision, int) \
+                or base_revision < 0:
+            raise ValueError("base_revision must be a non-negative integer")
+        if isinstance(size, bool) or not isinstance(size, int) \
+                or not 1 <= size <= MAX_STREAM_PAYLOAD_BYTES:
+            raise ValueError("size must be between 1 byte and 64 MiB")
+        if not isinstance(expected_digest, (bytes, bytearray, memoryview)):
+            raise ValueError("expected_digest must be a 32-byte SHA-256 digest")
+        expected = bytes(expected_digest)
+        if len(expected) != 32:
+            raise ValueError("expected_digest must be a 32-byte SHA-256 digest")
+        # A non-writable role is rejected before a single chunk is pulled
+        # from the source; the commit re-checks it inside the transaction.
+        self._require_writable()
+        try:
+            iterator = iter(chunks)
+        except TypeError as exc:
+            raise ValueError("chunks must be an iterable of bytes chunks") from exc
+
+        staging_dir = Path(self.path).parent
+        fd, staging_name = tempfile.mkstemp(
+            prefix=f".{Path(self.path).name}.putstream-", dir=staging_dir
+        )
+        staging = Path(staging_name)
+        try:
+            hasher = hashlib.sha256()
+            total = 0
+            with os.fdopen(fd, "wb") as out:
+                while True:
+                    try:
+                        chunk = next(iterator)
+                    except StopIteration:
+                        break
+                    if not isinstance(chunk, (bytes, bytearray, memoryview)):
+                        raise ValueError("stream chunks must be bytes")
+                    piece = bytes(chunk)
+                    if not 1 <= len(piece) <= MAX_STREAM_CHUNK_BYTES:
+                        raise ValueError("stream chunks must be 1 byte to 256 KiB")
+                    if total + len(piece) > size:
+                        raise ValueError("stream delivers more than the declared size")
+                    out.write(piece)
+                    hasher.update(piece)
+                    total += len(piece)
+            if total != size:
+                raise ValueError("stream length does not match the declared size")
+            if hasher.digest() != expected:
+                raise DamagedRecord("stream content does not match the expected digest")
+            return self._commit_stream(name, base_revision, staging, size, expected)
+        finally:
+            # Committed bytes live in the database; anything else (rejected,
+            # truncated, disconnected input) must not linger once this call
+            # is over.  A force-stopped process can leave the file behind,
+            # which is harmless: readers never consult it.
+            try:
+                staging.unlink()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _copy_into_blob(source, blob, size, expected):
+        """Stream ``size`` bytes from ``source`` into an open incremental
+        BLOB, proving along the way that the staged bytes still hash to the
+        digest the commit is about to publish."""
+        hasher = hashlib.sha256()
+        remaining = size
+        while remaining:
+            piece = source.read(min(_STREAM_COPY_CHUNK, remaining))
+            if not piece:
+                raise DamagedRecord("staged stream shrank before commit")
+            blob.write(piece)
+            hasher.update(piece)
+            remaining -= len(piece)
+        if hasher.digest() != expected:
+            raise DamagedRecord("staged stream failed verification at commit")
+
+    def _install_stream_blob(self, db, table, name, source, size, expected):
+        rowid = db.execute(
+            f"SELECT rowid FROM {table} WHERE name = ?", (name,)
+        ).fetchone()[0]
+        blob = db.blobopen(table, "payload", rowid)
+        try:
+            self._copy_into_blob(source, blob, size, expected)
+        finally:
+            blob.close()
+
+    def _commit_stream(self, name, base_revision, staging, size, expected):
+        """Install the fully verified staging file as one atomic replacement.
+
+        The base revision is judged here, against the authoritative revision
+        at commit time -- writes confirmed while the source was still
+        streaming make an older base stale."""
+        with self.writer() as db:
+            self._check_writable_in(db)
+            row = db.execute(
+                "SELECT COALESCE(h.revision, r.revision) "
+                "FROM records AS r LEFT JOIN record_heads AS h ON h.name = r.name "
+                "WHERE r.name = ?",
+                (name,),
+            ).fetchone()
+            current = None if row is None else row[0]
+            if base_revision == 0:
+                if current is not None:
+                    raise StaleRepair(f"record {name!r} already exists")
+                new_revision = 1
+            elif current is None or current != base_revision:
+                raise StaleRepair(
+                    "base revision does not match the authoritative revision"
+                )
+            else:
+                new_revision = current + 1
+            # Reserve both overflow chains up front as zeroblobs, then fill
+            # them through the incremental BLOB API: the 64 MiB body crosses
+            # into the database in small pieces, never as one allocation.
+            # SQLite only applies the zeroblob fast path (zero pages written
+            # without materializing the blob) when every trailing column is
+            # NULL, empty or itself a zeroblob -- a real 32-byte digest after
+            # the payload would force the whole record to materialize in
+            # memory.  So the records row carries a zeroblob(32) placeholder
+            # digest; the authoritative digest lives in record_heads, which
+            # every read path prefers via COALESCE.
+            db.execute(
+                "REPLACE INTO records (name, revision, payload, digest) "
+                "VALUES (?, ?, zeroblob(?), zeroblob(32))",
+                (name, new_revision, size),
+            )
+            db.execute(
+                "REPLACE INTO witnesses (name, revision, payload) "
+                "VALUES (?, ?, zeroblob(?))",
+                (name, new_revision, size),
+            )
+            with open(staging, "rb") as source:
+                self._install_stream_blob(db, "records", name, source, size, expected)
+                source.seek(0)
+                self._install_stream_blob(db, "witnesses", name, source, size, expected)
+            self._sync_heads_in(db, name, new_revision, expected, new_revision)
+            # A full replacement resets every byte-level editing baseline,
+            # exactly like put(): older sheets are stale from now on.
+            db.execute(
+                "INSERT INTO patch_state (name, floor_revision) VALUES (?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET floor_revision = excluded.floor_revision",
+                (name, new_revision),
+            )
+            db.execute("DELETE FROM patch_history WHERE name = ?", (name,))
+            db.execute("DELETE FROM patch_pending WHERE name = ?", (name,))
+        return new_revision
+
+    @contextmanager
+    def open_stream(self, name):
+        """Yield ``(revision, body)`` for one committed revision of ``name``.
+
+        The whole body is independently re-hashed against the digest stored
+        for the selected revision BEFORE anything is handed out: a damaged
+        body raises DamagedRecord while entering the context even when the
+        witness is healthy or only the last chunk is corrupt, and a missing
+        name raises KeyError.  ``body.read(n)`` returns at most ``n`` bytes
+        (1 byte to 256 KiB per call) in order and ``b""`` at the end.  The
+        read transaction stays open for the whole context, so the verified
+        revision remains fully readable even if other processes overwrite
+        the name in the meantime; readers that open later see the new
+        revision.
+        """
+        db = self.connect()
+        blob = None
+        reader = None
+        try:
+            db.execute("BEGIN")
+            row = db.execute(
+                "SELECT r.rowid, COALESCE(h.revision, r.revision), "
+                "COALESCE(h.digest, r.digest) "
+                "FROM records AS r LEFT JOIN record_heads AS h ON h.name = r.name "
+                "WHERE r.name = ?",
+                (name,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(name)
+            rowid, revision, expected = row
+            if not isinstance(expected, (bytes, bytearray)) or len(expected) != 32:
+                raise DamagedRecord(f"record {name!r} has no valid original digest")
+            expected = bytes(expected)
+            blob = db.blobopen("records", "payload", rowid, readonly=True)
+            hasher = hashlib.sha256()
+            while True:
+                piece = blob.read(_STREAM_COPY_CHUNK)
+                if not piece:
+                    break
+                hasher.update(piece)
+            if hasher.digest() != expected:
+                raise DamagedRecord(f"record {name!r} failed verification")
+            # Verified: rewind and hand out the bounded reader.  The open
+            # transaction pins this snapshot, so the bytes just proven stay
+            # readable to their very end regardless of later commits.
+            blob.seek(0)
+            reader = _StreamReader(blob)
+            yield revision, reader
+        finally:
+            if reader is not None:
+                reader.close()
+            try:
+                if blob is not None:
+                    blob.close()
+            finally:
+                try:
+                    db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                db.close()
 
     # ------------------------------------------------------------------
     # Archive export / verification / retirement / archive repair

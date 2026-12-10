@@ -7,6 +7,57 @@ a revision, a SHA-256 digest of its body and a same-revision witness in the
 record still matches the ticket. A new `put()` increments the revision and
 replaces record and witness atomically.
 
+## Chunked streaming hand-over
+
+A collection device can hand a large record over in fixed-size chunks and a
+verifier can drain a committed record piece by piece — neither side ever holds
+the whole body in memory, so a 64 MiB record changes hands inside a small
+constant RSS budget:
+
+```python
+new_revision = store.put_stream(
+    name, base_revision,                      # revision the device saw (0 = new name)
+    chunks,                                   # one-shot iterable of bytes chunks
+    size=size,                                # declared total length
+    expected_digest=sha256_of_the_whole_body, # 32 bytes
+)
+
+with store.open_stream(name) as (revision, body):
+    while chunk := body.read(256 * 1024):     # 1 byte .. 256 KiB per call
+        ...
+```
+
+Semantics:
+
+* `put_stream` accepts names of 1–128 UTF-8 bytes, bodies of 1 byte to 64 MiB
+  and chunks of 1 byte to 256 KiB.  The source may pause or fail at any point;
+  its own exceptions propagate unchanged.  Bad arguments, a non-writable role,
+  illegal chunks or a length mismatch raise `ValueError`; a body whose SHA-256
+  differs from `expected_digest` raises `DamagedRecord`.  Only a stream that
+  reaches EOF at exactly `size` with a matching digest may commit.
+* While the source is paused, `read()`, `put()` and `patch()` keep serving:
+  the input is spooled to a private staging file with no database lock held.
+  The commit re-judges `base_revision` against the authoritative revision at
+  that instant and raises `StaleRepair` on a mismatch.  Uncommitted input is
+  invisible to readers; a disconnect, a rejection or a force-stop before the
+  commit leaves every confirmed result untouched.
+* A successful commit is one atomic full replacement — body, digest, revision
+  and same-revision witness take effect together, an immediate force-stop
+  reopens cleanly, and older edit sheets are invalidated exactly as with
+  `put()`.  The body crosses into the database through SQLite's incremental
+  BLOB API over zeroblob-reserved rows (the records row carries a
+  `zeroblob(32)` placeholder digest so the zeroblob fast path applies; the
+  authoritative digest lives in `record_heads`, which every read path
+  prefers via `COALESCE`).
+* `open_stream` pins one committed revision in a read transaction and
+  independently re-hashes the ENTIRE body against the stored digest before
+  handing anything out: a missing name raises `KeyError`, a damaged body
+  raises `DamagedRecord` while entering the context — even with a healthy
+  witness or damage confined to the last chunk.  The pinned snapshot keeps
+  the verified revision readable to its end even if other processes
+  overwrite the name; readers that open later see the new revision.  Bodies
+  in pre-sidecar libraries are served the same way.
+
 ## Byte-level patches with range-conflict merging
 
 Two proofreaders editing different byte ranges of the same record no longer
@@ -201,4 +252,10 @@ with promotion. `test_patch.py` covers byte-level patching: edit validation,
 disjoint/adjacent merging, touch-and-revert and stale-base rejection, the
 32-revision window, full-`put`/takeover floors, the paused-`ready()` merge
 window, the library growth budget, SIGKILL before and after publishing, and
-ticket/repair restoration of damaged edited bytes.
+ticket/repair restoration of damaged edited bytes. `test_stream.py` covers the
+chunked hand-over: argument/chunk validation, commit-time base-revision
+judgment, source disconnects, witness repair of streamed records, edit-sheet
+invalidation, bounded verified reads pinned to one revision, a paused device
+racing concurrent `put()`/`patch()` calls, SIGKILL mid-stream, a 64 MiB commit
+and streamed read in separate processes under a 24 MiB RSS budget, and
+tail-damaged legacy libraries.
