@@ -58,6 +58,57 @@ Semantics:
   overwrite the name; readers that open later see the new revision.  Bodies
   in pre-sidecar libraries are served the same way.
 
+## Pausable retained verification views and WAL reclamation
+
+A verifier that pauses halfway through a 48 MiB record would otherwise pin
+the WAL: while its read snapshot stays open, no checkpoint can truncate the
+log and the directory grows without bound.  `open_stream(name, retained=True)`
+hands out a *pausable* view instead, and `Store.checkpoint()` lets operations
+reclaim the WAL underneath it:
+
+```python
+with store.open_stream(name, retained=True) as (revision, body):
+    while chunk := body.read(256 * 1024):   # 1 byte .. 256 KiB per call
+        ...                                  # may pause here arbitrarily
+
+store.checkpoint()                            # truncates the WAL; returns None
+```
+
+Semantics:
+
+* Retained views are only for writable libraries, names of 1–128 UTF-8 bytes
+  and bodies of 1 byte to 64 MiB, and at most four may be open per library at
+  once; any of these violations, or a non-writable role, raises `ValueError`.
+  Entering the context selects the then-current committed revision and
+  re-verifies the WHOLE body against the stored digest before handing out
+  `(revision, body)` — `KeyError`, `DamagedRecord`, read-size and EOF
+  conventions are exactly as with the default `open_stream()`.
+* The verified body is spooled to a shared on-disk copy (one per
+  `(name, revision)`, shared by every view of that revision) and the read
+  snapshot is released before anything is handed out.  The view then reads
+  from its own file descriptor, so no later commit and no WAL reclamation
+  can change its remaining bytes, and a paused view holds no database
+  transaction at all.  Bytes already handed out by `read()` immediately stop
+  counting.  Closing the view — or the owning process exiting, even by
+  force-stop — releases it (its lock-file flock is reaped by any other
+  process); views held by other processes stay valid.
+* One library retains at most 64 MiB of not-yet-read OLD revision bodies.
+  The current revision never counts, and a byte still needed by several
+  views of one revision counts only once.  `put()`, `put_stream()` and
+  `patch()` — after their own commit checks — add the still-unread part of
+  the revision they are about to supersede to that total and raise
+  `RetentionFull` when it would exceed the budget: the current body,
+  revision, witness and delivery progress are all left untouched and no
+  delivery item is produced.  Reading or closing views frees budget, so the
+  same write can simply be retried; a `patch()` paused inside `ready()`
+  reserves nothing and is judged from live state only when it resumes.
+* `Store.checkpoint()` returns `None` once it has reclaimed the library's
+  WAL.  With no ordinary stream reader mid-read, no write transaction
+  committing and every retained view paused (not reading or closing), the
+  reclamation completes.  Normal writes, delivery and the default
+  `open_stream()` keep their original behavior, and a 48 MiB or 32 MiB
+  retained read in a fresh process stays within a 24 MiB peak-RSS increase.
+
 ## Byte-level patches with range-conflict merging
 
 Two proofreaders editing different byte ranges of the same record no longer
@@ -322,4 +373,10 @@ delivery queue: enable/next/ack validation, independent in-order pickup,
 item production by every write path, the 16-pending capacity gate and
 `DeliveryFull`, delivery size limits, repair producing no items, SIGKILL
 durability of writes and confirmations, and both acceptance scenarios with
-their library-directory growth budgets.
+their library-directory growth budgets. `test_retained.py` covers the
+pausable retained views: validation and role/size/fan-out limits, damaged
+bodies, shared per-revision copies, the 64 MiB retention budget and
+`RetentionFull` (including the exact-headroom and read-to-free-budget
+cases), WAL reclamation with `checkpoint()`, force-stop reaping, and the
+multi-process acceptance scenario with its checkpoint latency, WAL-size,
+RSS and directory budgets against a control library.

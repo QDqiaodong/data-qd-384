@@ -181,6 +181,71 @@ def worker_read_big(argv):
         _report(result, f"exc {type(exc).__name__} {exc}")
 
 
+def worker_view_driver(argv):
+    """Open a retained view, then follow read/finish commands from files.
+
+    argv: db name expected_rev ready digest_hex
+
+    The view is opened with ``retained=True``; ``ready`` is dropped once it
+    is open and paused.  A reporter thread continuously writes the peak RSS
+    delta measured from BEFORE the product import to ``ready + ".peak"`` so
+    the parent can check the budget even if this process is force-stopped.
+    Commands arrive as files:
+
+    * ``ready + ".cmd.<token>"`` holding ``read <N>``: read N more bytes,
+      then drop ``ready + ".done.<token>"``.
+    * ``ready + ".cmd.finish"``: read to EOF, verify the SHA-256 of every
+      byte handed out, write ``ready + ".result"`` and exit.
+    """
+    db, name, expected_rev, ready, digest_hex = argv
+    sampler = RssSampler().start()
+    stop = threading.Event()
+
+    def report_peak():
+        while not stop.is_set():
+            Path(ready + ".peak").write_text(str(sampler.peak - sampler.baseline))
+            stop.wait(0.02)
+
+    threading.Thread(target=report_peak, daemon=True).start()
+    try:
+        import store
+        hasher = hashlib.sha256()
+        with store.Store(db).open_stream(name, retained=True) as (revision, body):
+            assert revision == int(expected_rev), (revision, expected_rev)
+            Path(ready).write_text("open")
+            while True:
+                for cmd in sorted(Path(ready).parent.glob(Path(ready).name + ".cmd.*")):
+                    token = cmd.name.rsplit(".cmd.", 1)[1]
+                    parts = cmd.read_text().split()
+                    cmd.unlink()
+                    if parts[0] == "read":
+                        remaining = int(parts[1])
+                        while remaining > 0:
+                            piece = body.read(min(CHUNK, remaining))
+                            if not piece:
+                                break
+                            hasher.update(piece)
+                            remaining -= len(piece)
+                        Path(ready + ".done." + token).write_text("read")
+                    elif parts[0] == "finish":
+                        while True:
+                            piece = body.read(CHUNK)
+                            if not piece:
+                                break
+                            hasher.update(piece)
+                        assert hasher.hexdigest() == digest_hex, "retained digest mismatch"
+                        _report(ready + ".result", f"ok {sampler.peak - sampler.baseline}")
+                        Path(ready + ".done." + token).write_text("finish")
+                if Path(ready + ".result").exists():
+                    return
+                time.sleep(0.02)
+    except Exception as exc:  # noqa: BLE001 - reported to the parent
+        _report(ready + ".result", f"exc {type(exc).__name__} {exc}")
+    finally:
+        stop.set()
+        Path(ready + ".peak").write_text(str(sampler.peak - sampler.baseline))
+
+
 def main():
     mode = sys.argv[1]
     if mode == "paused-commit":
@@ -189,6 +254,8 @@ def main():
         worker_commit_big(sys.argv[2:])
     elif mode == "read-big":
         worker_read_big(sys.argv[2:])
+    elif mode == "view-driver":
+        worker_view_driver(sys.argv[2:])
     else:
         raise SystemExit(f"unknown worker mode: {mode}")
 

@@ -13,6 +13,21 @@ the whole body against the stored digest before handing anything out, and
 then yields a bounded ``read(n)`` reader that keeps serving the verified
 revision even if other processes overwrite the name.
 
+A verifier that pauses mid-read would otherwise pin the WAL forever:
+``Store.open_stream(name, retained=True)`` instead spools the verified body
+to a shared on-disk copy and releases the read snapshot before handing
+anything out, so a paused view never blocks WAL reclamation and
+``Store.checkpoint()`` can truncate the WAL while readers are paused.  A
+library retains at most 64 MiB of not-yet-read OLD revision bodies (the
+current revision never counts, and a byte still needed by several views of
+one revision counts once); ``put``/``put_stream``/``patch`` judge after
+their own commit checks whether the revision they supersede still has
+unread retained bytes and refuse with ``RetentionFull`` -- changing nothing
+-- when the budget would be exceeded, so the write can simply be retried
+once readers advance or views close.  A view is released on close or when
+its process dies (its lock-file flock is reaped by any other process);
+views held by other processes stay valid.
+
 Two proofreaders can edit different byte ranges of the same record through
 ``Store.patch(name, base_revision, edits, *, ready=None)`` instead of
 round-tripping a full replacement body.  A patch carries only the changed
@@ -71,6 +86,7 @@ standby over a single self-contained byte-packet chain:
   packet can ``promote(cut)`` to an independent writable library.
 """
 
+import fcntl
 import hashlib
 import hmac
 import json
@@ -99,6 +115,16 @@ MAX_STREAM_NAME_BYTES = 128
 MAX_STREAM_CHUNK_BYTES = 256 * 1024
 MAX_STREAM_PAYLOAD_BYTES = 64 * 1024 * 1024
 _STREAM_COPY_CHUNK = 1024 * 1024
+
+# Pausable retained verification views (Store.open_stream(retained=True)).
+# A retained view reads from a private on-disk copy of one committed revision
+# instead of pinning a WAL snapshot, so operations can reclaim the WAL while
+# readers are paused.  The library retains at most MAX_RETAINED_BYTES of
+# not-yet-read OLD revision bodies; the current revision never counts.
+MAX_RETAINED_NAME_BYTES = 128
+MAX_RETAINED_PAYLOAD_BYTES = 64 * 1024 * 1024
+MAX_RETAINED_VIEWS = 4
+MAX_RETAINED_BYTES = 64 * 1024 * 1024
 
 # Whole-library sync (source -> standby packet chain) limits.
 MAX_SYNC_NAMES = 128
@@ -140,6 +166,10 @@ class DeliveryFull(Exception):
     pass
 
 
+class RetentionFull(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class Ticket:
     name: str
@@ -171,6 +201,61 @@ class _StreamReader:
 
     def close(self):
         self._closed = True
+
+
+class _RetainedReader:
+    """Bounded ordered reader over one retained on-disk copy of a revision.
+
+    A retained view serves bytes from a private open file descriptor on the
+    shared per-(name, revision) copy, so a paused view holds NO database
+    transaction and never blocks WAL reclamation.  Each ``read(n)`` (1 byte
+    to 256 KiB) returns up to ``n`` bytes in order and ``b""`` at the end;
+    every handed-out byte immediately stops counting against the library's
+    retention budget, and the new position is persisted so other processes
+    can recompute the budget and so a force-stop leaves a consistent state.
+    """
+
+    def __init__(self, store, view_id, seg_key, seg_fd, lock_fd, lock_name, size):
+        self._store = store
+        self._view_id = view_id
+        self._seg_key = seg_key
+        self._seg_fd = seg_fd
+        self._lock_fd = lock_fd
+        self._lock_name = lock_name
+        self._size = size
+        self._pos = 0
+        self._closed = False
+        self._registry = None
+
+    def read(self, n):
+        if isinstance(n, bool) or not isinstance(n, int) \
+                or not 1 <= n <= MAX_STREAM_CHUNK_BYTES:
+            raise ValueError("stream reads must request 1 byte to 256 KiB")
+        if self._closed:
+            raise ValueError("the stream reader is closed")
+        data = os.pread(self._seg_fd, min(n, self._size - self._pos), self._pos)
+        if data:
+            self._pos += len(data)
+            if self._registry is None:
+                self._registry = self._store._connect_registry(create=False)
+            if self._registry is not None:
+                self._registry.execute(
+                    "UPDATE ret_views SET pos = ? WHERE view_id = ?",
+                    (self._pos, self._view_id),
+                )
+        return data
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._registry is not None:
+            self._registry.close()
+            self._registry = None
+        self._store._release_retained_view(
+            self._view_id, self._seg_key, self._seg_fd,
+            self._lock_fd, self._lock_name,
+        )
 
 
 def digest(payload):
@@ -483,42 +568,47 @@ class Store:
 
     def put(self, name, payload):
         self._require_writable()
-        with self.writer() as db:
-            self._check_writable_in(db)
-            delivery = self._delivery_enabled_in(db, name)
-            if delivery and not 1 <= len(payload) <= MAX_DELIVERY_PAYLOAD_BYTES:
-                raise ValueError("delivery payloads must be 1 byte to 8 MiB")
-            old_payload = None
-            if db.execute("SELECT 1 FROM records WHERE name = ?", (name,)).fetchone() is None:
-                revision = 1
-            else:
-                # The sidecar head, not the base table column, holds the
-                # authoritative revision once byte-level patches exist.
-                state = self.record(db, name)
-                revision = state[0] + 1
+        with self._retained_lock():
+            with self.writer() as db:
+                self._check_writable_in(db)
+                delivery = self._delivery_enabled_in(db, name)
+                if delivery and not 1 <= len(payload) <= MAX_DELIVERY_PAYLOAD_BYTES:
+                    raise ValueError("delivery payloads must be 1 byte to 8 MiB")
+                old_payload = None
+                if db.execute("SELECT 1 FROM records WHERE name = ?", (name,)).fetchone() is None:
+                    revision = 1
+                else:
+                    # The sidecar head, not the base table column, holds the
+                    # authoritative revision once byte-level patches exist.
+                    state = self.record(db, name)
+                    revision = state[0] + 1
+                    if delivery:
+                        # The replaced body becomes the new item's reverse delta.
+                        old_payload = bytes(state[1])
                 if delivery:
-                    # The replaced body becomes the new item's reverse delta.
-                    old_payload = bytes(state[1])
-            if delivery:
-                self._require_delivery_slot_in(db, name)
-            body_digest = digest(payload)
-            db.execute("REPLACE INTO records VALUES (?, ?, ?, ?)", (name, revision, payload, body_digest))
-            db.execute("REPLACE INTO witnesses VALUES (?, ?, ?)", (name, revision, payload))
-            self._sync_heads_in(db, name, revision, body_digest, revision)
-            # A full replacement resets every byte-level editing baseline:
-            # any sheet based on an older body is stale from now on, and the
-            # earliest still-acceptable patch revision moves to this one.
-            db.execute(
-                "INSERT INTO patch_state (name, floor_revision) VALUES (?, ?) "
-                "ON CONFLICT(name) DO UPDATE SET floor_revision = excluded.floor_revision",
-                (name, revision),
-            )
-            db.execute("DELETE FROM patch_history WHERE name = ?", (name,))
-            db.execute("DELETE FROM patch_pending WHERE name = ?", (name,))
-            if delivery:
-                self._append_delivery_item_in(
-                    db, name, revision, body_digest, self._delivery_delta_full(old_payload)
+                    self._require_delivery_slot_in(db, name)
+                if revision > 1:
+                    # Superseding the current revision turns it into an old
+                    # one; its still-unread retained bytes must fit the budget.
+                    self._check_retention_in(db, name, state[0], len(state[1]))
+                body_digest = digest(payload)
+                db.execute("REPLACE INTO records VALUES (?, ?, ?, ?)", (name, revision, payload, body_digest))
+                db.execute("REPLACE INTO witnesses VALUES (?, ?, ?)", (name, revision, payload))
+                self._sync_heads_in(db, name, revision, body_digest, revision)
+                # A full replacement resets every byte-level editing baseline:
+                # any sheet based on an older body is stale from now on, and the
+                # earliest still-acceptable patch revision moves to this one.
+                db.execute(
+                    "INSERT INTO patch_state (name, floor_revision) VALUES (?, ?) "
+                    "ON CONFLICT(name) DO UPDATE SET floor_revision = excluded.floor_revision",
+                    (name, revision),
                 )
+                db.execute("DELETE FROM patch_history WHERE name = ?", (name,))
+                db.execute("DELETE FROM patch_pending WHERE name = ?", (name,))
+                if delivery:
+                    self._append_delivery_item_in(
+                        db, name, revision, body_digest, self._delivery_delta_full(old_payload)
+                    )
         return revision
 
     @staticmethod
@@ -764,9 +854,10 @@ class Store:
                     self._discard_pending(name, packed)
                     raise
             try:
-                with self.writer() as db:
-                    self._check_writable_in(db)
-                    published = self._publish_patch(db, name, base_revision, packed)
+                with self._retained_lock():
+                    with self.writer() as db:
+                        self._check_writable_in(db)
+                        published = self._publish_patch(db, name, base_revision, packed)
             except BaseException:
                 # A rejected publish (stale bytes, conflict, damage) commits
                 # nothing; remove the now-dead staging row as well.  Matched on
@@ -913,6 +1004,11 @@ class Store:
         delivery = self._delivery_enabled_in(db, name)
         if delivery:
             self._require_delivery_slot_in(db, name)
+
+        # Publishing supersedes the current revision; its still-unread
+        # retained bytes must fit the budget.  A sheet paused in ready()
+        # reserved nothing -- this is judged from live state only now.
+        self._check_retention_in(db, name, revision, payload_len)
 
         record_rowid = db.execute(
             "SELECT rowid FROM records WHERE name = ?", (name,)
@@ -1132,77 +1228,83 @@ class Store:
         The base revision is judged here, against the authoritative revision
         at commit time -- writes confirmed while the source was still
         streaming make an older base stale."""
-        with self.writer() as db:
-            self._check_writable_in(db)
-            row = db.execute(
-                "SELECT COALESCE(h.revision, r.revision) "
-                "FROM records AS r LEFT JOIN record_heads AS h ON h.name = r.name "
-                "WHERE r.name = ?",
-                (name,),
-            ).fetchone()
-            current = None if row is None else row[0]
-            if base_revision == 0:
+        with self._retained_lock():
+            with self.writer() as db:
+                self._check_writable_in(db)
+                row = db.execute(
+                    "SELECT COALESCE(h.revision, r.revision), length(r.payload) "
+                    "FROM records AS r LEFT JOIN record_heads AS h ON h.name = r.name "
+                    "WHERE r.name = ?",
+                    (name,),
+                ).fetchone()
+                current = None if row is None else row[0]
+                old_size = None if row is None else row[1]
+                if base_revision == 0:
+                    if current is not None:
+                        raise StaleRepair(f"record {name!r} already exists")
+                    new_revision = 1
+                elif current is None or current != base_revision:
+                    raise StaleRepair(
+                        "base revision does not match the authoritative revision"
+                    )
+                else:
+                    new_revision = current + 1
+                # A delivery-bound name keeps its own size range and capacity
+                # gate; the replaced body becomes the new item's reverse delta.
+                delivery = self._delivery_enabled_in(db, name)
+                old_payload = None
+                if delivery:
+                    if not 1 <= size <= MAX_DELIVERY_PAYLOAD_BYTES:
+                        raise ValueError("delivery payloads must be 1 byte to 8 MiB")
+                    self._require_delivery_slot_in(db, name)
+                    old_payload = bytes(self.record(db, name)[1])
                 if current is not None:
-                    raise StaleRepair(f"record {name!r} already exists")
-                new_revision = 1
-            elif current is None or current != base_revision:
-                raise StaleRepair(
-                    "base revision does not match the authoritative revision"
+                    # Superseding the current revision turns it into an old
+                    # one; its still-unread retained bytes must fit the budget.
+                    self._check_retention_in(db, name, current, old_size)
+                # Reserve both overflow chains up front as zeroblobs, then fill
+                # them through the incremental BLOB API: the 64 MiB body crosses
+                # into the database in small pieces, never as one allocation.
+                # SQLite only applies the zeroblob fast path (zero pages written
+                # without materializing the blob) when every trailing column is
+                # NULL, empty or itself a zeroblob -- a real 32-byte digest after
+                # the payload would force the whole record to materialize in
+                # memory.  So the records row carries a zeroblob(32) placeholder
+                # digest; the authoritative digest lives in record_heads, which
+                # every read path prefers via COALESCE.
+                db.execute(
+                    "REPLACE INTO records (name, revision, payload, digest) "
+                    "VALUES (?, ?, zeroblob(?), zeroblob(32))",
+                    (name, new_revision, size),
                 )
-            else:
-                new_revision = current + 1
-            # A delivery-bound name keeps its own size range and capacity
-            # gate; the replaced body becomes the new item's reverse delta.
-            delivery = self._delivery_enabled_in(db, name)
-            old_payload = None
-            if delivery:
-                if not 1 <= size <= MAX_DELIVERY_PAYLOAD_BYTES:
-                    raise ValueError("delivery payloads must be 1 byte to 8 MiB")
-                self._require_delivery_slot_in(db, name)
-                old_payload = bytes(self.record(db, name)[1])
-            # Reserve both overflow chains up front as zeroblobs, then fill
-            # them through the incremental BLOB API: the 64 MiB body crosses
-            # into the database in small pieces, never as one allocation.
-            # SQLite only applies the zeroblob fast path (zero pages written
-            # without materializing the blob) when every trailing column is
-            # NULL, empty or itself a zeroblob -- a real 32-byte digest after
-            # the payload would force the whole record to materialize in
-            # memory.  So the records row carries a zeroblob(32) placeholder
-            # digest; the authoritative digest lives in record_heads, which
-            # every read path prefers via COALESCE.
-            db.execute(
-                "REPLACE INTO records (name, revision, payload, digest) "
-                "VALUES (?, ?, zeroblob(?), zeroblob(32))",
-                (name, new_revision, size),
-            )
-            db.execute(
-                "REPLACE INTO witnesses (name, revision, payload) "
-                "VALUES (?, ?, zeroblob(?))",
-                (name, new_revision, size),
-            )
-            with open(staging, "rb") as source:
-                self._install_stream_blob(db, "records", name, source, size, expected)
-                source.seek(0)
-                self._install_stream_blob(db, "witnesses", name, source, size, expected)
-            self._sync_heads_in(db, name, new_revision, expected, new_revision)
-            # A full replacement resets every byte-level editing baseline,
-            # exactly like put(): older sheets are stale from now on.
-            db.execute(
-                "INSERT INTO patch_state (name, floor_revision) VALUES (?, ?) "
-                "ON CONFLICT(name) DO UPDATE SET floor_revision = excluded.floor_revision",
-                (name, new_revision),
-            )
-            db.execute("DELETE FROM patch_history WHERE name = ?", (name,))
-            db.execute("DELETE FROM patch_pending WHERE name = ?", (name,))
-            if delivery:
-                self._append_delivery_item_in(
-                    db, name, new_revision, expected,
-                    self._delivery_delta_full(old_payload),
+                db.execute(
+                    "REPLACE INTO witnesses (name, revision, payload) "
+                    "VALUES (?, ?, zeroblob(?))",
+                    (name, new_revision, size),
                 )
+                with open(staging, "rb") as source:
+                    self._install_stream_blob(db, "records", name, source, size, expected)
+                    source.seek(0)
+                    self._install_stream_blob(db, "witnesses", name, source, size, expected)
+                self._sync_heads_in(db, name, new_revision, expected, new_revision)
+                # A full replacement resets every byte-level editing baseline,
+                # exactly like put(): older sheets are stale from now on.
+                db.execute(
+                    "INSERT INTO patch_state (name, floor_revision) VALUES (?, ?) "
+                    "ON CONFLICT(name) DO UPDATE SET floor_revision = excluded.floor_revision",
+                    (name, new_revision),
+                )
+                db.execute("DELETE FROM patch_history WHERE name = ?", (name,))
+                db.execute("DELETE FROM patch_pending WHERE name = ?", (name,))
+                if delivery:
+                    self._append_delivery_item_in(
+                        db, name, new_revision, expected,
+                        self._delivery_delta_full(old_payload),
+                    )
         return new_revision
 
     @contextmanager
-    def open_stream(self, name):
+    def open_stream(self, name, *, retained=False):
         """Yield ``(revision, body)`` for one committed revision of ``name``.
 
         The whole body is independently re-hashed against the digest stored
@@ -1210,12 +1312,33 @@ class Store:
         body raises DamagedRecord while entering the context even when the
         witness is healthy or only the last chunk is corrupt, and a missing
         name raises KeyError.  ``body.read(n)`` returns at most ``n`` bytes
-        (1 byte to 256 KiB per call) in order and ``b""`` at the end.  The
-        read transaction stays open for the whole context, so the verified
-        revision remains fully readable even if other processes overwrite
-        the name in the meantime; readers that open later see the new
-        revision.
+        (1 byte to 256 KiB per call) in order and ``b""`` at the end.
+
+        With the default ``retained=False`` the read transaction stays open
+        for the whole context, so the verified revision remains fully
+        readable even if other processes overwrite the name in the meantime;
+        readers that open later see the new revision.
+
+        With ``retained=True`` the verified body is instead spooled to a
+        shared on-disk copy and the read transaction is released before
+        anything is handed out, so a paused view never blocks WAL
+        reclamation (see ``checkpoint``).  Retained views are limited to
+        writable libraries, names of 1-128 UTF-8 bytes and bodies of 1 byte
+        to 64 MiB, and at most four may be open per library at once; the
+        violations raise ValueError.  Later commits and WAL reclamation
+        cannot change the remaining bytes of an already handed-out view.
         """
+        if retained:
+            if not isinstance(name, str) \
+                    or not 1 <= len(name.encode("utf-8")) <= MAX_RETAINED_NAME_BYTES:
+                raise ValueError("retained view name must be 1 to 128 UTF-8 bytes")
+            self._require_writable()
+            revision, reader = self._open_retained_view(name)
+            try:
+                yield revision, reader
+            finally:
+                reader.close()
+            return
         db = self.connect()
         blob = None
         reader = None
@@ -1261,6 +1384,419 @@ class Store:
                 except sqlite3.Error:
                     pass
                 db.close()
+
+    # ------------------------------------------------------------------
+    # Pausable retained verification views and WAL reclamation
+    # ------------------------------------------------------------------
+    #
+    # A retained view (``open_stream(name, retained=True)``) lets operations
+    # reclaim the WAL while a verification read is paused.  Instead of
+    # pinning a WAL snapshot, the view spools the verified body to a shared
+    # on-disk copy named by (name, revision) and serves every ``read`` from
+    # a private file descriptor on that copy, so a paused view holds no
+    # database transaction at all.  Views are tracked in a small sidecar
+    # registry next to the library; each view's liveness is an exclusive
+    # flock on its own lock file, which the kernel releases even on a
+    # force-stop, so any other process can reap the dead view.
+    #
+    # The library retains at most MAX_RETAINED_BYTES of not-yet-read OLD
+    # revision bodies (the current revision never counts, and a byte still
+    # needed by several views of one revision counts once).  ``put``,
+    # ``put_stream`` and ``patch`` therefore judge -- after their own commit
+    # checks -- whether the revision they are about to supersede still has
+    # unread retained bytes; if keeping them would exceed the budget they
+    # raise RetentionFull and change nothing.  Reading or closing views
+    # frees budget, so the same write can simply be retried.
+    #
+    # ``checkpoint()`` reclaims the WAL once no ordinary stream reader is
+    # mid-read, no write transaction is committing and every retained view
+    # is paused.
+
+    def _retained_prefix(self):
+        return f".{Path(self.path).name}."
+
+    def _registry_path(self):
+        return Path(self.path).parent / (self._retained_prefix()[:-1] + ".retreg")
+
+    @contextmanager
+    def _retained_lock(self):
+        """Serialize retained-view structural changes and write judgments.
+
+        A fresh descriptor is opened per acquisition so that every holder
+        gets an independent flock; the kernel releases it on close or death.
+        """
+        lock_path = Path(self.path).parent / (self._retained_prefix()[:-1] + ".retlock")
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def _connect_registry(self, create):
+        """Open the retained-view registry sidecar (or None when absent)."""
+        path = self._registry_path()
+        if not create and not path.exists():
+            return None
+        db = sqlite3.connect(os.fspath(path), timeout=5, isolation_level=None)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS ret_segments (
+                seg_key TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                file TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ret_views (
+                view_id TEXT PRIMARY KEY,
+                seg_key TEXT NOT NULL,
+                pos INTEGER NOT NULL DEFAULT 0,
+                lock_file TEXT NOT NULL
+            );
+        """)
+        return db
+
+    def _drop_segment_if_unused(self, registry, seg_key):
+        """Delete a retained copy once no live view references it."""
+        remaining = registry.execute(
+            "SELECT COUNT(*) FROM ret_views WHERE seg_key = ?", (seg_key,)
+        ).fetchone()[0]
+        if remaining:
+            return
+        row = registry.execute(
+            "SELECT file FROM ret_segments WHERE seg_key = ?", (seg_key,)
+        ).fetchone()
+        registry.execute("DELETE FROM ret_segments WHERE seg_key = ?", (seg_key,))
+        if row is not None:
+            try:
+                os.unlink(Path(self.path).parent / row[0])
+            except OSError:
+                pass
+
+    def _reap_dead_views(self, registry):
+        """Remove views whose owning process is gone (its flock is free)."""
+        base = Path(self.path).parent
+        rows = registry.execute(
+            "SELECT view_id, seg_key, lock_file FROM ret_views"
+        ).fetchall()
+        for view_id, seg_key, lock_file in rows:
+            alive = False
+            try:
+                fd = os.open(base / lock_file, os.O_RDWR)
+            except OSError:
+                fd = None
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    alive = True
+                os.close(fd)
+            if alive:
+                continue
+            registry.execute("DELETE FROM ret_views WHERE view_id = ?", (view_id,))
+            try:
+                os.unlink(base / lock_file)
+            except OSError:
+                pass
+            self._drop_segment_if_unused(registry, seg_key)
+
+    def _sweep_retained_dir(self, registry):
+        """Drop orphaned spool temps and unregistered copies.
+
+        Runs under the retained lock, so no spool is in progress and any
+        leftover temp belongs to a force-stopped open.
+        """
+        base = Path(self.path).parent
+        prefix = self._retained_prefix()
+        known = {row[0] for row in registry.execute("SELECT file FROM ret_segments")}
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            name = entry.name
+            if not name.startswith(prefix):
+                continue
+            if ".retspool-" in name or (".retseg-" in name and name not in known):
+                try:
+                    os.unlink(entry)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _verify_segment_file(path, size, expected):
+        """Re-hash an existing retained copy against the stored digest."""
+        try:
+            if os.path.getsize(path) != size:
+                return False
+            hasher = hashlib.sha256()
+            with open(path, "rb") as handle:
+                while True:
+                    piece = handle.read(_STREAM_COPY_CHUNK)
+                    if not piece:
+                        break
+                    hasher.update(piece)
+            return hasher.digest() == expected
+        except OSError:
+            return False
+
+    def _spool_segment(self, blob, seg_path, size, expected):
+        """Copy the verified body out of the database into ``seg_path``.
+
+        The body is re-hashed as it crosses; only a byte-exact match with
+        the stored digest is published (atomically) as the shared copy.
+        """
+        seg_path = Path(seg_path)
+        tmp_path = seg_path.with_name(seg_path.name.replace(".retseg-", ".retspool-", 1))
+        hasher = hashlib.sha256()
+        try:
+            with open(tmp_path, "wb") as out:
+                remaining = size
+                while remaining:
+                    piece = blob.read(min(_STREAM_COPY_CHUNK, remaining))
+                    if not piece:
+                        raise DamagedRecord("record body shrank during retained spool")
+                    out.write(piece)
+                    hasher.update(piece)
+                    remaining -= len(piece)
+                out.flush()
+                os.fsync(out.fileno())
+            if hasher.digest() != expected:
+                raise DamagedRecord("record failed verification")
+            os.replace(tmp_path, seg_path)
+            _fsync_directory(seg_path.parent)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    def _open_retained_view(self, name):
+        """Verify the current revision, pin a shared copy, register the view."""
+        base = Path(self.path).parent
+        dbname = Path(self.path).name
+        with self._retained_lock():
+            registry = self._connect_registry(create=True)
+            view_id = None
+            lock_fd = None
+            lock_name = None
+            seg_fd = None
+            seg_key = None
+            registered = False
+            try:
+                self._reap_dead_views(registry)
+                self._sweep_retained_dir(registry)
+                count = registry.execute("SELECT COUNT(*) FROM ret_views").fetchone()[0]
+                if count >= MAX_RETAINED_VIEWS:
+                    raise ValueError(
+                        f"this library already has {MAX_RETAINED_VIEWS} retained views"
+                    )
+                # Select the current committed revision and read its head.
+                with closing(self.connect()) as db:
+                    db.execute("BEGIN")
+                    row = db.execute(
+                        "SELECT r.rowid, COALESCE(h.revision, r.revision), "
+                        "COALESCE(h.digest, r.digest), length(r.payload) "
+                        "FROM records AS r LEFT JOIN record_heads AS h ON h.name = r.name "
+                        "WHERE r.name = ?",
+                        (name,),
+                    ).fetchone()
+                    db.execute("ROLLBACK")
+                if row is None:
+                    raise KeyError(name)
+                rowid, revision, expected, size = row
+                if not isinstance(expected, (bytes, bytearray)) or len(expected) != 32:
+                    raise DamagedRecord(f"record {name!r} has no valid original digest")
+                expected = bytes(expected)
+                if not 1 <= size <= MAX_RETAINED_PAYLOAD_BYTES:
+                    raise ValueError(
+                        f"record {name!r} is outside the 1 byte to 64 MiB retained-view scope"
+                    )
+                seg_key = hashlib.sha256(
+                    name.encode("utf-8") + b"\x00" + str(revision).encode("ascii")
+                ).hexdigest()
+                seg_file = f"{self._retained_prefix()}retseg-{seg_key}"
+                have = registry.execute(
+                    "SELECT 1 FROM ret_segments WHERE seg_key = ?", (seg_key,)
+                ).fetchone() is not None
+                if have and self._verify_segment_file(base / seg_file, size, expected):
+                    pass  # an earlier view left a good shared copy
+                else:
+                    if have:
+                        # The shared copy no longer verifies: re-spool it.
+                        registry.execute(
+                            "DELETE FROM ret_segments WHERE seg_key = ?", (seg_key,)
+                        )
+                        try:
+                            os.unlink(base / seg_file)
+                        except OSError:
+                            pass
+                    with closing(self.connect()) as db:
+                        db.execute("BEGIN")
+                        blob = db.blobopen("records", "payload", rowid, readonly=True)
+                        try:
+                            self._spool_segment(blob, base / seg_file, size, expected)
+                        finally:
+                            blob.close()
+                        db.execute("ROLLBACK")
+                # Liveness is the flock on the view's own lock file.
+                view_id = os.urandom(8).hex()
+                lock_name = f"{self._retained_prefix()}retview-{view_id}"
+                lock_fd = os.open(base / lock_name, os.O_RDWR | os.O_CREAT, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                registry.execute("BEGIN IMMEDIATE")
+                registry.execute(
+                    "INSERT OR IGNORE INTO ret_segments (seg_key, name, revision, size, file) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (seg_key, name, revision, size, seg_file),
+                )
+                registry.execute(
+                    "INSERT INTO ret_views (view_id, seg_key, pos, lock_file) "
+                    "VALUES (?, ?, 0, ?)",
+                    (view_id, seg_key, lock_name),
+                )
+                registry.execute("COMMIT")
+                registered = True
+                seg_fd = os.open(base / seg_file, os.O_RDONLY)
+            except BaseException:
+                if seg_fd is not None:
+                    try:
+                        os.close(seg_fd)
+                    except OSError:
+                        pass
+                if registered:
+                    registry.execute("DELETE FROM ret_views WHERE view_id = ?", (view_id,))
+                    self._drop_segment_if_unused(registry, seg_key)
+                if lock_fd is not None:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+                    try:
+                        os.unlink(base / lock_name)
+                    except OSError:
+                        pass
+                registry.close()
+                raise
+            registry.close()
+        reader = _RetainedReader(
+            self, view_id, seg_key, seg_fd, lock_fd, lock_name, size
+        )
+        return revision, reader
+
+    def _release_retained_view(self, view_id, seg_key, seg_fd, lock_fd, lock_name):
+        """Deregister a view and drop its copy if it was the last user.
+
+        Best-effort: a force-stopped peer's leftovers are swept by the next
+        retained operation, so a cleanup failure here must not mask the
+        caller's own exception.
+        """
+        base = Path(self.path).parent
+        try:
+            os.close(seg_fd)
+        except OSError:
+            pass
+        try:
+            with self._retained_lock():
+                registry = self._connect_registry(create=False)
+                if registry is not None:
+                    try:
+                        self._reap_dead_views(registry)
+                        registry.execute(
+                            "DELETE FROM ret_views WHERE view_id = ?", (view_id,)
+                        )
+                        self._drop_segment_if_unused(registry, seg_key)
+                        self._sweep_retained_dir(registry)
+                    finally:
+                        registry.close()
+        except (OSError, sqlite3.Error):
+            pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(base / lock_name)
+        except OSError:
+            pass
+
+    def _check_retention_in(self, db, name, old_revision, old_size):
+        """Admit superseding ``name``'s current revision or raise RetentionFull.
+
+        Called under the retained lock inside the write transaction, after
+        the operation's own commit checks; ``old_revision``/``old_size``
+        describe the about-to-be-old body.  The judgment adds that body's
+        still-unread part to the library's retained total and refuses to
+        exceed the budget.  Nothing is changed on rejection, so the caller
+        can simply be retried once readers advance or views close.
+        """
+        registry = self._connect_registry(create=False)
+        if registry is None:
+            retained, delta = 0, old_size
+        else:
+            try:
+                self._reap_dead_views(registry)
+                self._sweep_retained_dir(registry)
+                currents = dict(db.execute(
+                    "SELECT r.name, COALESCE(h.revision, r.revision) "
+                    "FROM records AS r LEFT JOIN record_heads AS h ON h.name = r.name"
+                ))
+                retained = 0
+                for sname, srev, ssize, minpos in registry.execute(
+                    "SELECT s.name, s.revision, s.size, MIN(v.pos) "
+                    "FROM ret_segments AS s JOIN ret_views AS v ON v.seg_key = s.seg_key "
+                    "GROUP BY s.seg_key"
+                ):
+                    current = currents.get(sname)
+                    if current is not None and srev < current:
+                        retained += ssize - minpos
+                row = registry.execute(
+                    "SELECT MIN(v.pos) FROM ret_segments AS s "
+                    "JOIN ret_views AS v ON v.seg_key = s.seg_key "
+                    "WHERE s.name = ? AND s.revision = ?",
+                    (name, old_revision),
+                ).fetchone()
+                minpos = row[0] if row is not None and row[0] is not None else 0
+                delta = old_size - minpos
+            finally:
+                registry.close()
+        if retained + delta > MAX_RETAINED_BYTES:
+            raise RetentionFull(
+                f"retaining the unread body of {name!r} revision {old_revision} "
+                f"would exceed the {MAX_RETAINED_BYTES}-byte retention budget"
+            )
+
+    def checkpoint(self):
+        """Reclaim this library's WAL and return None on success.
+
+        Completes once no ordinary stream reader is mid-read, no write
+        transaction is committing and every retained view is paused; a
+        paused retained view holds no database transaction, so it cannot
+        block reclamation.
+        """
+        deadline = time.monotonic() + 2.5
+        while True:
+            with closing(self.connect()) as db:
+                busy = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+            if not busy:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("WAL checkpoint did not complete")
+            time.sleep(0.05)
+        registry = self._connect_registry(create=False)
+        if registry is not None:
+            try:
+                while True:
+                    busy = registry.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+                    if not busy or time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+            finally:
+                registry.close()
+        return None
 
     # ------------------------------------------------------------------
     # Two-party delivery queue for every confirmed revision of one name
